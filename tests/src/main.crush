@@ -133,6 +133,95 @@ fn test_page_all_yanked_fallback() {
     crush_test.assert_false(str.contains(phtml, "crush-pkg add"), "no crush-pkg add when all yanked")
 }
 
+fn entry_toml(license, tag, rev, min_crush) {
+    let s = "name = \"sneaky\"\n"
+    s = s + "repo = \"https://github.com/someoneelse/sneaky\"\n"
+    s = s + "description = \"x\"\n"
+    s = s + "license = \"" + license + "\"\n"
+    s = s + "category = \"utilities\"\n"
+    s = s + "submitted_by = \"nixpt\"\n\n"
+    s = s + "[[versions]]\n"
+    s = s + "version = \"0.1.0\"\n"
+    s = s + "tag = \"" + tag + "\"\n"
+    s = s + "rev = \"" + rev + "\"\n"
+    if len(min_crush) > 0 { s = s + "min_crush = \"" + min_crush + "\"\n" }
+    s = s + "capabilities = []\n"
+    s = s + "yanked = false\n"
+    return s
+}
+
+fn entry_errors(license, tag, rev, min_crush) {
+    let res = registry.validate_package_toml(entry_toml(license, tag, rev, min_crush), "sneaky", [], true)
+    return str.join(res["errors"], " | ")
+}
+
+fn good_rev() {
+    return "be4ec31000000000000000000000000000000000"
+}
+
+fn test_sneaky_entry_rejected() {
+    let zero = "0000000000000000000000000000000000000000"
+    let res = registry.validate_package_toml(entry_toml("whatever I like", "v9.9.9", zero, "banana"), "sneaky", [], true)
+    crush_test.assert_false(res["ok"], "sneaky entry must fail")
+    let j = str.join(res["errors"], " | ")
+    crush_test.assert_contains(j, "tag `v9.9.9` does not match version (expected `v0.1.0`)", "tag mismatch")
+    crush_test.assert_contains(j, "min_crush", "bad min_crush")
+    crush_test.assert_contains(j, "license", "bad license")
+    crush_test.assert_contains(j, "all zeros", "zero rev")
+}
+
+fn test_clean_entry_passes() {
+    let res = registry.validate_package_toml(entry_toml("MIT OR Apache-2.0", "v0.1.0", good_rev(), "0.11.2"), "sneaky", [], true)
+    crush_test.assert_true(res["ok"], "clean entry passes")
+    let res2 = registry.validate_package_toml(entry_toml("MIT", "0.1.0", good_rev(), ""), "sneaky", [], true)
+    crush_test.assert_true(res2["ok"], "bare-version tag and no min_crush pass")
+}
+
+fn test_tag_rules() {
+    crush_test.assert_contains(entry_errors("MIT", "v9.9.9", good_rev(), ""), "does not match version", "mismatch rejected")
+    crush_test.assert_false(str.contains(entry_errors("MIT", "v0.1.0", good_rev(), ""), "does not match"), "v-prefixed ok")
+    crush_test.assert_false(str.contains(entry_errors("MIT", "0.1.0", good_rev(), ""), "does not match"), "bare ok")
+    let dup = entry_toml("MIT", "v0.1.0", good_rev(), "")
+    dup = dup + "\n[[versions]]\nversion = \"0.2.0\"\ntag = \"v0.1.0\"\nrev = \"" + good_rev() + "\"\ncapabilities = []\nyanked = false\n"
+    let res = registry.validate_package_toml(dup, "sneaky", [], true)
+    let j = str.join(res["errors"], " | ")
+    crush_test.assert_contains(j, "duplicate tag", "duplicate tag rejected")
+}
+
+fn test_min_crush_rules() {
+    crush_test.assert_contains(entry_errors("MIT", "v0.1.0", good_rev(), "banana"), "min_crush", "banana rejected")
+    crush_test.assert_false(str.contains(entry_errors("MIT", "v0.1.0", good_rev(), "0.12.0"), "min_crush"), "valid min_crush ok")
+    crush_test.assert_false(str.contains(entry_errors("MIT", "v0.1.0", good_rev(), ""), "min_crush"), "absent min_crush ok")
+}
+
+fn test_zero_rev_rejected() {
+    crush_test.assert_contains(entry_errors("MIT", "v0.1.0", "0000000000000000000000000000000000000000", ""), "all zeros", "zero rev")
+    crush_test.assert_false(str.contains(entry_errors("MIT", "v0.1.0", good_rev(), ""), "all zeros"), "normal rev ok")
+}
+
+fn test_spdx_expr() {
+    crush_test.assert_true(registry.is_valid_spdx_expr("MIT"), "MIT")
+    crush_test.assert_true(registry.is_valid_spdx_expr("MIT OR Apache-2.0"), "OR")
+    crush_test.assert_true(registry.is_valid_spdx_expr("(MIT OR Apache-2.0) AND BSD-3-Clause"), "parens")
+    crush_test.assert_true(registry.is_valid_spdx_expr("(MIT)"), "wrapped")
+    crush_test.assert_true(registry.is_valid_spdx_expr("Apache-2.0 WITH LLVM-exception"), "WITH ok")
+    crush_test.assert_true(registry.is_valid_spdx_expr("GPL-2.0-only WITH Classpath-exception-2.0"), "WITH classpath")
+    crush_test.assert_false(registry.is_valid_spdx_expr(""), "empty")
+    crush_test.assert_false(registry.is_valid_spdx_expr("   "), "blank")
+    crush_test.assert_false(registry.is_valid_spdx_expr("whatever I like"), "free text")
+    crush_test.assert_false(registry.is_valid_spdx_expr("Proprietary"), "unknown id")
+    crush_test.assert_false(registry.is_valid_spdx_expr("MIT OR"), "trailing op")
+    crush_test.assert_false(registry.is_valid_spdx_expr("OR MIT"), "leading op")
+    crush_test.assert_false(registry.is_valid_spdx_expr("MIT OR AND ISC"), "double op")
+    crush_test.assert_false(registry.is_valid_spdx_expr("MIT ISC"), "two ids")
+    crush_test.assert_false(registry.is_valid_spdx_expr("(MIT OR ISC"), "unclosed paren")
+    crush_test.assert_false(registry.is_valid_spdx_expr("MIT OR ISC)"), "extra close paren")
+    crush_test.assert_false(registry.is_valid_spdx_expr("MIT WITH Bogus-exception"), "bad exception")
+    crush_test.assert_false(registry.is_valid_spdx_expr("MIT WITH"), "dangling WITH")
+    crush_test.assert_false(registry.is_valid_spdx_expr("WITH LLVM-exception"), "leading WITH")
+    crush_test.assert_contains(entry_errors("whatever I like", "v0.1.0", good_rev(), ""), "license", "license error surfaces")
+}
+
 fn main() {
     let s = crush_test.suite_new("capsules-hub registry", "tests/src/main.crush")
     crush_test.suite_test(s, "valid zero-cap auto-merge", test_valid_zero_cap_auto_merge)
@@ -143,5 +232,11 @@ fn main() {
     crush_test.suite_test(s, "page shows dependencies block", test_page_shows_dependencies_block)
     crush_test.suite_test(s, "page snippet escapes hostile values", test_page_snippet_escapes_hostile_values)
     crush_test.suite_test(s, "page all-yanked fallback", test_page_all_yanked_fallback)
+    crush_test.suite_test(s, "sneaky entry rejected", test_sneaky_entry_rejected)
+    crush_test.suite_test(s, "clean entry passes", test_clean_entry_passes)
+    crush_test.suite_test(s, "tag rules", test_tag_rules)
+    crush_test.suite_test(s, "min_crush rules", test_min_crush_rules)
+    crush_test.suite_test(s, "zero rev rejected", test_zero_rev_rejected)
+    crush_test.suite_test(s, "spdx expressions", test_spdx_expr)
     crush_test.suite_run(s, "pretty", "")
 }
