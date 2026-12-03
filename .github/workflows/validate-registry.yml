@@ -1,0 +1,126 @@
+name: Validate capsules registry (REG-4)
+
+on:
+  workflow_call:
+    inputs:
+      packages_dir:
+        description: "Path to packages/*.toml in the caller checkout"
+        type: string
+        default: "packages"
+      changed_packages:
+        description: "Optional whitespace-separated package names (stems) to collect evidence for; empty = all"
+        type: string
+        default: ""
+      crush_pkg_version:
+        description: "Pinned crush-pkg version from crates.io (>= 0.13.0 for transitive capsule.lock)"
+        type: string
+        default: "0.13.0"
+      build_site:
+        description: "Upload generated index.json + static site as a workflow artifact"
+        type: boolean
+        default: false
+    outputs:
+      gate:
+        description: "auto-merge if every checked package is [auto-merge], else review-required"
+        value: ${{ jobs.validate.outputs.gate }}
+      summary:
+        description: "Hub validation output lines"
+        value: ${{ jobs.validate.outputs.summary }}
+  workflow_dispatch:
+    inputs:
+      packages_dir:
+        type: string
+        default: "sample-registry/packages"
+      crush_pkg_version:
+        type: string
+        default: "0.13.0"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      gate: ${{ steps.hub.outputs.gate }}
+      summary: ${{ steps.hub.outputs.summary }}
+    steps:
+      - name: Checkout caller registry
+        uses: actions/checkout@v4
+        with:
+          path: registry
+
+      - name: Checkout capsules-hub (trusted CI code)
+        uses: actions/checkout@v4
+        with:
+          repository: nixpt/capsules-hub
+          path: hub
+
+      - name: Cache crush-pkg ${{ inputs.crush_pkg_version }}
+        id: cache-crush-pkg
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/crush-pkg
+          key: ${{ runner.os }}-crush-pkg-${{ inputs.crush_pkg_version }}
+
+      - name: Install crush-pkg ${{ inputs.crush_pkg_version }}
+        if: steps.cache-crush-pkg.outputs.cache-hit != 'true'
+        run: cargo install crush-pkg --version "${{ inputs.crush_pkg_version }}" --locked
+
+      - name: Collect capability & dependency evidence (CI-owned)
+        env:
+          PACKAGES_DIR: ${{ inputs.packages_dir }}
+          CHANGED_PACKAGES: ${{ inputs.changed_packages }}
+        run: |
+          rm -rf reg4-evidence
+          mkdir -p reg4-evidence
+          ARGS=(--packages-dir "registry/$PACKAGES_DIR" --evidence-dir reg4-evidence)
+          if [ -n "$CHANGED_PACKAGES" ]; then
+            for pkg in $CHANGED_PACKAGES; do
+              ARGS+=(--pkg "$pkg")
+            done
+          fi
+          python3 hub/ci/collect_evidence.py "${ARGS[@]}"
+
+      - name: Run capsules-hub validator and gate
+        id: hub
+        env:
+          PACKAGES_DIR: ${{ inputs.packages_dir }}
+          CHANGED_PACKAGES: ${{ inputs.changed_packages }}
+        run: |
+          rm -rf reg4-out
+          # Paths must be relative to --fs-root (absolute paths are rejected by the fs sandbox)
+          set -o pipefail
+          (
+            cd hub
+            crush-pkg run --fs --fs-root "$GITHUB_WORKSPACE" --max-steps 50000000 -- \
+              "registry/$PACKAGES_DIR" \
+              reg4-out \
+              reg4-evidence
+          ) | tee "$RUNNER_TEMP/hub.log"
+
+          GATE="auto-merge"
+          if [ -n "$CHANGED_PACKAGES" ]; then
+            for pkg in $CHANGED_PACKAGES; do
+              if ! grep -Eq "^OK[[:space:]]+${pkg}[[:space:]]+\[auto-merge\]$" "$RUNNER_TEMP/hub.log"; then
+                GATE="review-required"
+              fi
+            done
+          else
+            if grep -q "\[review-required" "$RUNNER_TEMP/hub.log"; then
+              GATE="review-required"
+            fi
+          fi
+          echo "gate=$GATE" >> "$GITHUB_OUTPUT"
+          {
+            echo "summary<<EOF"
+            grep -E "^(OK|FAIL|Built) " "$RUNNER_TEMP/hub.log" || true
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload generated site artifact
+        if: inputs.build_site
+        uses: actions/upload-artifact@v4
+        with:
+          name: capsules-site
+          path: reg4-out
