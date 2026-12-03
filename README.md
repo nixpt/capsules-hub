@@ -120,8 +120,11 @@ is valid and none of these review reasons apply:
 - The hub checks that `rev` is well formed, not that it exists in `repo` or
   that `tag` points at it; the CI evidence step (REG-4) checks out the tag and
   must compare the two.
-- Evidence `dependencies` will come from `capsule.lock` once `crush-pkg`
-  resolves transitive dependencies (crush-ast#613).
+- Evidence `dependencies` should come from the package's `capsule.lock`,
+  which pins every direct and transitive git dependency once crush-ast#614
+  (fixes #613) lands. CI should map each lock entry to a registry package by
+  git URL (the entry's `repo`), not by the local dependency name, which a
+  manifest can alias.
 - `out_dir` must not already exist (`fs.mkdir` fails on an existing
   directory); remove it before re-running.
 - The hub itself declares `fs.read`, `fs.write`, `fs.list` and `fs.mkdir`. The
