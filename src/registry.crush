@@ -74,6 +74,104 @@ fn is_valid_github_url(url) {
     return true
 }
 
+fn spdx_ids() {
+    return ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MPL-2.0", "Zlib", "0BSD", "Unlicense", "CC0-1.0", "BSL-1.0", "GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0-only", "GPL-3.0-or-later", "LGPL-2.1-only", "LGPL-2.1-or-later", "LGPL-3.0-only", "LGPL-3.0-or-later", "AGPL-3.0-only", "AGPL-3.0-or-later"]
+}
+
+fn spdx_exceptions() {
+    return ["LLVM-exception", "Classpath-exception-2.0"]
+}
+
+fn spdx_tokenize(s) {
+    let toks = []
+    let cur = ""
+    let i = 0
+    while i < len(s) {
+        let ch = s[i]
+        if ch == " " || ch == "\t" || ch == "\n" {
+            if len(cur) > 0 { toks.push(cur) }
+            cur = ""
+        } else {
+            if ch == "(" || ch == ")" {
+                if len(cur) > 0 { toks.push(cur) }
+                cur = ""
+                toks.push(ch)
+            } else {
+                cur = cur + ch
+            }
+        }
+        i = i + 1
+    }
+    if len(cur) > 0 { toks.push(cur) }
+    return toks
+}
+
+fn is_valid_spdx_expr(s) {
+    let toks = spdx_tokenize(s)
+    if len(toks) == 0 { return false }
+    let ids = spdx_ids()
+    let excs = spdx_exceptions()
+    let want_operand = true
+    let last_id = false
+    let want_exc = false
+    let depth = 0
+    let i = 0
+    while i < len(toks) {
+        let t = toks[i]
+        if want_exc {
+            if !reg_arr_has(excs, t) { return false }
+            want_exc = false
+            last_id = false
+        } else {
+            if t == "(" {
+                if !want_operand { return false }
+                depth = depth + 1
+                last_id = false
+            } else {
+                if t == ")" {
+                    if want_operand { return false }
+                    depth = depth - 1
+                    if depth < 0 { return false }
+                    last_id = false
+                } else {
+                    if t == "OR" || t == "AND" {
+                        if want_operand { return false }
+                        want_operand = true
+                        last_id = false
+                    } else {
+                        if t == "WITH" {
+                            if !last_id { return false }
+                            want_exc = true
+                        } else {
+                            if !want_operand { return false }
+                            if !reg_arr_has(ids, t) { return false }
+                            want_operand = false
+                            last_id = true
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    if want_exc || want_operand || depth != 0 { return false }
+    return true
+}
+
+fn is_all_zero_rev(rev) {
+    if len(rev) == 0 { return false }
+    let i = 0
+    while i < len(rev) {
+        if rev[i] != "0" { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn tag_matches_version(tag, vstr) {
+    return tag == vstr || tag == "v" + vstr
+}
+
 fn allowed_categories() {
     return ["parsing", "crypto", "utilities", "testing", "cli", "data", "web", "templates", "graphics", "system", "ai"]
 }
@@ -168,9 +266,15 @@ fn validate_package_toml(text, expected_name, actual_caps, transitive_zero_cap) 
     if !is_valid_github_url(pkg["repo"]) {
         errors.push("repo must be canonical https://github.com/<owner>/<repo> without .git")
     }
+    if reg_map_has(pkg, "license") {
+        if !is_valid_spdx_expr(pkg["license"]) {
+            errors.push("license `" + pkg["license"] + "` is not a valid SPDX expression from the allowlist")
+        }
+    }
 
     let versions = pkg["versions"]
     let seen_vers = []
+    let seen_tags = []
     let any_caps = false
     let latest_ver_idx = -1
     let latest_sv = {}
@@ -205,6 +309,25 @@ fn validate_package_toml(text, expected_name, actual_caps, transitive_zero_cap) 
         }
         if len(v["tag"]) == 0 {
             errors.push("version `" + vstr + "` tag must be non-empty")
+        }
+        if len(v["tag"]) > 0 {
+            if !tag_matches_version(v["tag"], vstr) {
+                errors.push("version `" + vstr + "` tag `" + v["tag"] + "` does not match version (expected `v" + vstr + "`)")
+            }
+            if reg_arr_has(seen_tags, v["tag"]) {
+                errors.push("version `" + vstr + "` duplicate tag `" + v["tag"] + "`")
+            } else {
+                seen_tags.push(v["tag"])
+            }
+        }
+        if is_all_zero_rev(v["rev"]) {
+            errors.push("version `" + vstr + "` rev must not be all zeros")
+        }
+        if reg_map_has(v, "min_crush") {
+            let mc = semver.semver_parse(v["min_crush"])
+            if !mc["ok"] {
+                errors.push("version `" + vstr + "` min_crush `" + v["min_crush"] + "` is not a valid semver")
+            }
         }
         let vcaps = v["capabilities"]
         if len(vcaps) > 0 { any_caps = true }
