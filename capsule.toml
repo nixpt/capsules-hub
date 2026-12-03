@@ -7,7 +7,7 @@ description = "Crush capsule registry validator, index builder, and static site 
 entry = "src/main.crush"
 
 [capabilities]
-required = ["fs.read", "fs.write", "fs.list", "fs.mkdir"]
+required = ["fs.read", "fs.write", "fs.list", "fs.mkdir", "fs.exists"]
 
 [[dependencies]]
 name = "toml"
