@@ -45,6 +45,7 @@ fn main() {
 
     if failed > 0 {
         io.print("Aborting build: " + conv.to_str(failed) + " package(s) failed validation")
+        sys.exit(1)
         return
     }
 
