@@ -434,6 +434,35 @@ fn test_transitive_unregistered_or_unpinned_or_yanked_rev_needs_review() {
     crush_test.assert_contains(rs3[0], "not transitively zero-capability", "judges pinned rev not latest")
 }
 
+fn test_publisher_did_and_ci_signature_gate() {
+    let did = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH"
+    let base = entry_toml("nixpt", "[]", "false", "[]")
+    let pinned = str.replace(base, "submitted_by = \"nixpt\"", "submitted_by = \"nixpt\"\npublisher_did = \"" + did + "\"")
+
+    // 1. Pinned publisher_did without release_verified in evidence -> review-required
+    let r_miss = registry.validate_package_toml(pinned, "toml", good_ev())
+    crush_test.assert_true(r_miss["ok"], "missing sig evidence is not schema error")
+    crush_test.assert_eq(r_miss["gate"], "review-required", "missing sig requires review")
+
+    // 2. Pinned publisher_did with release_verified = true + matching publisher_did -> auto-merge
+    let ev_ok_txt = "[[versions]]\nversion = \"0.2.0\"\nrev = \"" + rev_a() + "\"\nactual_capabilities = []\ndependencies = []\nrelease_verified = true\nrelease_doc_id = \"sha256:abcd\"\npublisher_did = \"" + did + "\"\nsigner_did = \"" + did + "\"\nsigner_agent = \"nixpt.vyoma\"\n\n[[versions]]\nversion = \"0.1.0\"\nrev = \"" + rev_b() + "\"\nactual_capabilities = []\ndependencies = []\nrelease_verified = true\nrelease_doc_id = \"sha256:ef01\"\npublisher_did = \"" + did + "\"\nsigner_did = \"" + did + "\"\n"
+    let ev_ok = registry.parse_evidence(ev_ok_txt)["value"]
+    let r_ok = registry.validate_package_toml(pinned, "toml", ev_ok)
+    crush_test.assert_true(r_ok["ok"], "verified release passes")
+    crush_test.assert_eq(r_ok["gate"], "auto-merge", "verified zero-cap release auto-merges")
+
+    // 3. Pinned publisher_did with release_verified = false -> hard error (untrusted-signer)
+    let ev_bad = registry.parse_evidence("[[versions]]\nversion = \"0.2.0\"\nrev = \"" + rev_a() + "\"\nactual_capabilities = []\ndependencies = []\nrelease_verified = false\n")["value"]
+    let r_bad = registry.validate_package_toml(pinned, "toml", ev_bad)
+    crush_test.assert_false(r_bad["ok"], "failed sig verification is hard error")
+    crush_test.assert_contains(str.join(r_bad["errors"], "; "), "untrusted-signer", "reports untrusted-signer")
+
+    // 4. Invalid publisher_did format rejected
+    let bad_did = str.replace(base, "submitted_by = \"nixpt\"", "submitted_by = \"nixpt\"\npublisher_did = \"not-a-did\"")
+    let r_did = registry.validate_package_toml(bad_did, "toml", good_ev())
+    crush_test.assert_false(r_did["ok"], "malformed publisher_did rejected")
+}
+
 fn test_add_review_reasons_flips_gate() {
     let res = registry.validate_package_toml(entry_toml("nixpt", "[]", "false", "[]"), "toml", good_ev())
     crush_test.assert_eq(res["gate"], "auto-merge", "starts auto-merge")
@@ -472,6 +501,7 @@ fn main() {
     crush_test.suite_test(s, "transitive unknown dep", test_transitive_unknown_dep_needs_review)
     crush_test.suite_test(s, "transitive cycle terminates", test_transitive_cycle_terminates_and_needs_review)
     crush_test.suite_test(s, "transitive pinned rev attacks", test_transitive_unregistered_or_unpinned_or_yanked_rev_needs_review)
+    crush_test.suite_test(s, "publisher_did and CI signature gate", test_publisher_did_and_ci_signature_gate)
     crush_test.suite_test(s, "add_review_reasons flips gate", test_add_review_reasons_flips_gate)
     crush_test.suite_run(s, "pretty", "")
 }

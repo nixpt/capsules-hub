@@ -172,6 +172,10 @@ fn tag_matches_version(tag, vstr) {
     return tag == vstr || tag == "v" + vstr
 }
 
+fn is_valid_did_key(did) {
+    return str.starts_with(did, "did:key:z6Mk") && len(did) >= 52
+}
+
 fn allowed_categories() {
     return ["parsing", "crypto", "utilities", "testing", "cli", "data", "web", "templates", "graphics", "system", "ai"]
 }
@@ -198,6 +202,7 @@ fn build_package_schema() {
     pkg_fields["category"] = schema.s_enum(allowed_categories())
     pkg_fields["submitted_by"] = schema.s_string()
     pkg_fields["public_key"] = schema.s_string()
+    pkg_fields["publisher_did"] = schema.s_string()
     pkg_fields["versions"] = schema.s_min(schema.s_array(ver_schema), 1)
     let pkg_req = ["name", "repo", "description", "license", "category", "submitted_by", "versions"]
     return schema.s_strict(schema.s_object(pkg_fields, pkg_req))
@@ -209,6 +214,11 @@ fn build_evidence_schema() {
     rec_fields["rev"] = schema.s_string()
     rec_fields["actual_capabilities"] = schema.s_array(schema.s_string())
     rec_fields["dependencies"] = schema.s_array(schema.s_string())
+    rec_fields["release_verified"] = schema.s_bool()
+    rec_fields["release_doc_id"] = schema.s_string()
+    rec_fields["publisher_did"] = schema.s_string()
+    rec_fields["signer_did"] = schema.s_string()
+    rec_fields["signer_agent"] = schema.s_string()
     let rec_req = ["version", "rev", "actual_capabilities", "dependencies"]
     let rec_schema = schema.s_strict(schema.s_object(rec_fields, rec_req))
     let ev_fields = {}
@@ -495,6 +505,13 @@ fn validate_package_toml(text, expected_name, evidence) {
         }
     }
 
+    let has_pub_did = reg_map_has(pkg, "publisher_did")
+    if has_pub_did {
+        if !is_valid_did_key(pkg["publisher_did"]) {
+            errors.push("invalid publisher_did `" + pkg["publisher_did"] + "` (expected did:key:z6Mk...)")
+        }
+    }
+
     let versions = pkg["versions"]
     let seen_vers = []
     let seen_tags = []
@@ -588,6 +605,15 @@ fn validate_package_toml(text, expected_name, evidence) {
                 }
                 if len(cdiff["extra"]) > 0 {
                     reasons.push("version `" + cstr + "` declares unused capabilities: " + str.join(cdiff["extra"], ", "))
+                }
+                if has_pub_did {
+                    if !reg_map_has(rec, "release_verified") {
+                        reasons.push("version `" + cstr + "` missing CI release signature verification")
+                    } else if !rec["release_verified"] {
+                        errors.push("version `" + cstr + "` release signature failed verification (untrusted-signer)")
+                    } else if reg_map_has(rec, "publisher_did") && rec["publisher_did"] != pkg["publisher_did"] {
+                        errors.push("version `" + cstr + "` evidence publisher_did does not match pinned publisher_did")
+                    }
                 }
             }
         }
