@@ -9,20 +9,25 @@ required = []
 
 [[dependencies]]
 name = "toml"
-path = "../../toml-crush"
+git = "https://github.com/nixpt/toml-crush"
+tag = "v0.1.0"
 
 [[dependencies]]
 name = "semver"
-path = "../../semver-crush"
+git = "https://github.com/nixpt/semver-crush"
+tag = "v0.1.0"
 
 [[dependencies]]
 name = "schema"
-path = "../../schema-crush"
+git = "https://github.com/nixpt/schema-crush"
+tag = "v0.1.0"
 
 [[dependencies]]
 name = "template"
-path = "../../template-crush"
+git = "https://github.com/nixpt/template-crush"
+tag = "v0.1.0"
 
 [[dependencies]]
 name = "crush_test"
-path = "../../crush-test"
+git = "https://github.com/nixpt/crush-test"
+tag = "v0.1.0"
