@@ -7,9 +7,16 @@ schema, and writes a static site plus a machine-readable index.
 
 ## Running
 
-Dependencies are sibling checkouts: `toml-crush`, `semver-crush`,
-`schema-crush`, `template-crush` (and `crush-test` for the tests). Pass each
-one's `src` directory with `-L`, plus this repo's own `src`:
+Dependencies (`toml-crush`, `semver-crush`, `schema-crush`, `template-crush`,
+and `crush-test` for the tests) are git+tag dependencies on the published
+`v0.1.0` repos, resolved and pinned by `crush-pkg` (`capsule.lock`):
+
+```sh
+crush-pkg run --fs --fs-root . --max-steps 50000000 -- [packages_dir] [out_dir]
+```
+
+Without `crush-pkg`, check out the five repos as siblings and pass each `src`
+directory with `-L`, plus this repo's own `src`:
 
 ```sh
 crush run \
@@ -19,6 +26,7 @@ crush run \
   src/main.crush [packages_dir] [out_dir]
 ```
 
+- Exit status is 1 if any entry fails validation, 0 otherwise.
 - `packages_dir` defaults to `sample-registry/packages`, `out_dir` to `dist`.
 - `--max-steps 50000000` is required: the default of 1,000,000 runs out at
   around 20 entries.
@@ -27,6 +35,13 @@ crush run \
   build prints `FAIL <name>: ...` lines and aborts without writing output.
 
 ## Unit tests
+
+```sh
+cd tests
+crush-pkg run --max-steps 50000000
+```
+
+Or with sibling checkouts:
 
 ```sh
 cd tests
