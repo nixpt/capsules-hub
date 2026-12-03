@@ -105,6 +105,169 @@ fn build_package_schema() {
     return schema.s_strict(schema.s_object(pkg_fields, pkg_req))
 }
 
+fn build_evidence_schema() {
+    let rec_fields = {}
+    rec_fields["version"] = schema.s_string()
+    rec_fields["rev"] = schema.s_string()
+    rec_fields["actual_capabilities"] = schema.s_array(schema.s_string())
+    rec_fields["dependencies"] = schema.s_array(schema.s_string())
+    let rec_req = ["version", "rev", "actual_capabilities", "dependencies"]
+    let rec_schema = schema.s_strict(schema.s_object(rec_fields, rec_req))
+    let ev_fields = {}
+    ev_fields["versions"] = schema.s_array(rec_schema)
+    return schema.s_strict(schema.s_object(ev_fields, ["versions"]))
+}
+
+// Parse + strictly validate a CI-produced evidence file. Returns
+// {ok, errors, value}. A malformed file is a hard error for its package.
+fn parse_evidence(text) {
+    let errors = []
+    let out = {}
+    out["value"] = {}
+    let parsed = toml.toml_parse(text)
+    if !parsed["ok"] {
+        errors.push("evidence toml parse error: " + parsed["error"])
+    } else {
+        let ev = parsed["value"]
+        let sres = schema.schema_validate(build_evidence_schema(), ev)
+        if !sres["ok"] {
+            let serrs = sres["errors"]
+            let i = 0
+            while i < len(serrs) {
+                let e = serrs[i]
+                errors.push("evidence schema " + e["path"] + ": " + e["message"])
+                i = i + 1
+            }
+        } else {
+            let recs = ev["versions"]
+            let seen = []
+            let j = 0
+            while j < len(recs) {
+                let rv = recs[j]["version"]
+                if reg_arr_has(seen, rv) {
+                    errors.push("evidence has duplicate version `" + rv + "`")
+                } else {
+                    seen.push(rv)
+                }
+                j = j + 1
+            }
+            out["value"] = ev
+        }
+    }
+    out["ok"] = len(errors) == 0
+    out["errors"] = errors
+    return out
+}
+
+// Index of the evidence record for `version`, or -1.
+fn evidence_index(evidence, version) {
+    if !reg_map_has(evidence, "versions") { return -1 }
+    let recs = evidence["versions"]
+    let i = 0
+    while i < len(recs) {
+        if recs[i]["version"] == version { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn repo_owner(repo) {
+    if !is_valid_github_url(repo) { return "" }
+    let parts = str.split(str.substring(repo, 19, len(repo)), "/")
+    return parts[0]
+}
+
+fn gate_result(ok, errors, reasons, pkg, latest_idx) {
+    let res = {}
+    res["ok"] = ok
+    res["errors"] = errors
+    res["review_reasons"] = reasons
+    let gate = "review-required"
+    if ok && len(reasons) == 0 { gate = "auto-merge" }
+    res["gate"] = gate
+    res["auto_merge_eligible"] = gate == "auto-merge"
+    res["latest_index"] = latest_idx
+    res["pkg"] = pkg
+    return res
+}
+
+// Add extra review reasons (e.g. from the transitive pass) and recompute the gate.
+fn add_review_reasons(res, extra) {
+    let reasons = []
+    let i = 0
+    while i < len(res["review_reasons"]) {
+        reasons.push(res["review_reasons"][i])
+        i = i + 1
+    }
+    let j = 0
+    while j < len(extra) {
+        reasons.push(extra[j])
+        j = j + 1
+    }
+    return gate_result(res["ok"], res["errors"], reasons, res["pkg"], res["latest_index"])
+}
+
+// infos: map name -> {"pkg": parsed entry, "evidence": parsed evidence or {}}.
+// True iff `name`'s latest non-yanked version declares no caps, its evidence
+// for that version shows no actual caps and all its evidence dependencies are
+// registry packages that are themselves transitively zero-cap. Unknown names
+// and cycles (name already on `stack`) are not zero-cap.
+fn is_transitive_zero_cap(name, infos, stack) {
+    if reg_arr_has(stack, name) { return false }
+    if !reg_map_has(infos, name) { return false }
+    let info = infos[name]
+    let versions = info["pkg"]["versions"]
+    let lidx = resolve_latest_version(versions)
+    if lidx < 0 { return false }
+    let lv = versions[lidx]
+    if len(lv["capabilities"]) > 0 { return false }
+    let ev = info["evidence"]
+    let ei = evidence_index(ev, lv["version"])
+    if ei < 0 { return false }
+    let rec = ev["versions"][ei]
+    if len(rec["actual_capabilities"]) > 0 { return false }
+    let next_stack = []
+    let k = 0
+    while k < len(stack) {
+        next_stack.push(stack[k])
+        k = k + 1
+    }
+    next_stack.push(name)
+    let deps = rec["dependencies"]
+    let d = 0
+    while d < len(deps) {
+        if !is_transitive_zero_cap(deps[d], infos, next_stack) { return false }
+        d = d + 1
+    }
+    return true
+}
+
+// Review reasons for the dependencies of `name` (latest non-yanked version's
+// evidence). Empty when there is no evidence (that is reported elsewhere).
+fn dependency_review_reasons(name, infos) {
+    let reasons = []
+    if !reg_map_has(infos, name) { return reasons }
+    let info = infos[name]
+    let versions = info["pkg"]["versions"]
+    let lidx = resolve_latest_version(versions)
+    if lidx < 0 { return reasons }
+    let ev = info["evidence"]
+    let ei = evidence_index(ev, versions[lidx]["version"])
+    if ei < 0 { return reasons }
+    let deps = ev["versions"][ei]["dependencies"]
+    let d = 0
+    while d < len(deps) {
+        let dep = deps[d]
+        if !reg_map_has(infos, dep) {
+            reasons.push("dependency `" + dep + "` is not in the registry")
+        } else if !is_transitive_zero_cap(dep, infos, [name]) {
+            reasons.push("dependency `" + dep + "` is not transitively zero-capability")
+        }
+        d = d + 1
+    }
+    return reasons
+}
+
 fn diff_capabilities(declared, actual) {
     let missing = []
     let extra = []
@@ -125,17 +288,12 @@ fn diff_capabilities(declared, actual) {
     return out
 }
 
-fn validate_package_toml(text, expected_name, actual_caps, transitive_zero_cap) {
+fn validate_package_toml(text, expected_name, evidence) {
     let errors = []
     let parsed = toml.toml_parse(text)
     if !parsed["ok"] {
         errors.push("toml parse error: " + parsed["error"])
-        let fail_out = {}
-        fail_out["ok"] = false
-        fail_out["errors"] = errors
-        fail_out["auto_merge_eligible"] = false
-        fail_out["pkg"] = {}
-        return fail_out
+        return gate_result(false, errors, [], {}, -1)
     }
     let pkg = parsed["value"]
     let sres = schema.schema_validate(build_package_schema(), pkg)
@@ -147,12 +305,7 @@ fn validate_package_toml(text, expected_name, actual_caps, transitive_zero_cap) 
             errors.push("schema " + e["path"] + ": " + e["message"])
             i = i + 1
         }
-        let sfail = {}
-        sfail["ok"] = false
-        sfail["errors"] = errors
-        sfail["auto_merge_eligible"] = false
-        sfail["pkg"] = pkg
-        return sfail
+        return gate_result(false, errors, [], pkg, -1)
     }
 
     let name = pkg["name"]
@@ -211,30 +364,57 @@ fn validate_package_toml(text, expected_name, actual_caps, transitive_zero_cap) 
         vi = vi + 1
     }
 
-    let check_idx = latest_ver_idx
-    if check_idx < 0 && len(versions) > 0 { check_idx = len(versions) - 1 }
-    if check_idx >= 0 {
-        let latest_entry = versions[check_idx]
-        let cdiff = diff_capabilities(latest_entry["capabilities"], actual_caps)
-        if !cdiff["ok"] {
-            if len(cdiff["missing"]) > 0 {
-                errors.push("undeclared capabilities detected: " + str.join(cdiff["missing"], ", "))
+    // Capability evidence (produced by CI, never the submitter) is checked
+    // against EVERY non-yanked version; yanked versions are not checked.
+    let reasons = []
+    let ev_versions = []
+    if reg_map_has(evidence, "versions") { ev_versions = evidence["versions"] }
+    if latest_ver_idx < 0 {
+        reasons.push("no non-yanked version")
+    }
+    let ci = 0
+    while ci < len(versions) {
+        let cv = versions[ci]
+        if !cv["yanked"] {
+            let cstr = cv["version"]
+            let declared = cv["capabilities"]
+            if len(declared) > 0 {
+                reasons.push("version `" + cstr + "` declares capabilities: " + str.join(declared, ", "))
             }
-            if len(cdiff["extra"]) > 0 {
-                errors.push("extra declared capabilities not used by capsule: " + str.join(cdiff["extra"], ", "))
+            let ei = evidence_index(evidence, cstr)
+            if ei < 0 {
+                reasons.push("no capability evidence for version `" + cstr + "`")
+            } else {
+                let rec = ev_versions[ei]
+                if rec["rev"] != cv["rev"] {
+                    errors.push("version `" + cstr + "` evidence rev " + rec["rev"] + " does not match entry rev " + cv["rev"])
+                }
+                let cdiff = diff_capabilities(declared, rec["actual_capabilities"])
+                if len(cdiff["missing"]) > 0 {
+                    errors.push("version `" + cstr + "` uses undeclared capabilities: " + str.join(cdiff["missing"], ", "))
+                }
+                if len(cdiff["extra"]) > 0 {
+                    reasons.push("version `" + cstr + "` declares unused capabilities: " + str.join(cdiff["extra"], ", "))
+                }
             }
         }
+        ci = ci + 1
+    }
+    let ej = 0
+    while ej < len(ev_versions) {
+        let evs = ev_versions[ej]["version"]
+        if !reg_arr_has(seen_vers, evs) {
+            errors.push("evidence record for version `" + evs + "` which the entry does not have")
+        }
+        ej = ej + 1
     }
 
-    let ok = len(errors) == 0
-    let auto_merge = ok && !any_caps && len(actual_caps) == 0 && transitive_zero_cap
-    let res = {}
-    res["ok"] = ok
-    res["errors"] = errors
-    res["auto_merge_eligible"] = auto_merge
-    res["latest_index"] = latest_ver_idx
-    res["pkg"] = pkg
-    return res
+    let owner = repo_owner(pkg["repo"])
+    if len(owner) > 0 && owner != pkg["submitted_by"] {
+        reasons.push("repo owner `" + owner + "` differs from submitted_by `" + pkg["submitted_by"] + "`")
+    }
+
+    return gate_result(len(errors) == 0, errors, reasons, pkg, latest_ver_idx)
 }
 
 fn json_escape(s) {

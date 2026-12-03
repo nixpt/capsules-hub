@@ -20,25 +20,6 @@ fn sample_valid_toml() {
     return s
 }
 
-fn test_valid_zero_cap_auto_merge() {
-    let res = registry.validate_package_toml(sample_valid_toml(), "toml", [], true)
-    crush_test.assert_true(res["ok"], "valid zero-cap package passes")
-    crush_test.assert_true(res["auto_merge_eligible"], "zero-cap + zero-cap transitive is auto-merge eligible")
-}
-
-fn test_transitive_cap_blocks_auto_merge() {
-    let res = registry.validate_package_toml(sample_valid_toml(), "toml", [], false)
-    crush_test.assert_true(res["ok"], "package itself is valid")
-    crush_test.assert_false(res["auto_merge_eligible"], "transitive cap must block auto-merge")
-}
-
-fn test_undeclared_capability_rejected() {
-    let res = registry.validate_package_toml(sample_valid_toml(), "toml", ["net.http"], true)
-    crush_test.assert_false(res["ok"], "undeclared net.http must fail validation")
-    crush_test.assert_false(res["auto_merge_eligible"], "failed validation cannot auto-merge")
-    crush_test.assert_contains(str.join(res["errors"], ";"), "undeclared capabilities", "names undeclared cap")
-}
-
 fn test_reserved_name_and_bad_sha_and_git_suffix_rejected() {
     let bad = "name = \"std\"\n"
     bad = bad + "repo = \"https://github.com/nixpt/std.git\"\n"
@@ -52,7 +33,7 @@ fn test_reserved_name_and_bad_sha_and_git_suffix_rejected() {
     bad = bad + "rev = \"deadbeef\"\n"
     bad = bad + "capabilities = []\n"
     bad = bad + "yanked = false\n"
-    let res = registry.validate_package_toml(bad, "std", [], true)
+    let res = registry.validate_package_toml(bad, "std", {})
     crush_test.assert_false(res["ok"], "invalid package must fail")
     let joined = str.join(res["errors"], " | ")
     crush_test.assert_contains(joined, "reserved", "catches reserved name")
@@ -81,7 +62,7 @@ fn test_yanked_skipped_in_index_and_xss_escaped_in_html() {
     multi = multi + "rev = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n"
     multi = multi + "capabilities = []\n"
     multi = multi + "yanked = false\n"
-    let res = registry.validate_package_toml(multi, "semver", [], true)
+    let res = registry.validate_package_toml(multi, "semver", {})
     crush_test.assert_true(res["ok"], "multi-version with yanked newest is valid")
     let idx = registry.build_index_json([res["pkg"]])
     crush_test.assert_contains(idx, "\"latest\": \"0.1.5\"", "latest skips yanked 0.2.0")
@@ -109,7 +90,7 @@ fn fake_pkg(name, repo, yanked) {
 }
 
 fn test_page_shows_dependencies_block() {
-    let res = registry.validate_package_toml(sample_valid_toml(), "toml", [], true)
+    let res = registry.validate_package_toml(sample_valid_toml(), "toml", {})
     let phtml = registry.render_package_html(res["pkg"])
     crush_test.assert_contains(phtml, "[[dependencies]]", "page has dependencies block")
     crush_test.assert_contains(phtml, "toml-crush", "page has repo url")
@@ -133,15 +114,223 @@ fn test_page_all_yanked_fallback() {
     crush_test.assert_false(str.contains(phtml, "crush-pkg add"), "no crush-pkg add when all yanked")
 }
 
+fn rev_a() { return "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+fn rev_b() { return "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+
+fn entry_toml(owner, caps_a, yanked_b, caps_b) {
+    // two versions: 0.2.0 (caps_a, non-yanked) and 0.1.0 (caps_b, yanked_b)
+    let s = "name = \"toml\"\n"
+    s = s + "repo = \"https://github.com/" + owner + "/toml-crush\"\n"
+    s = s + "description = \"d\"\nlicense = \"MIT\"\ncategory = \"parsing\"\nsubmitted_by = \"nixpt\"\n\n"
+    s = s + "[[versions]]\nversion = \"0.2.0\"\ntag = \"v0.2.0\"\n"
+    s = s + "rev = \"" + rev_a() + "\"\ncapabilities = " + caps_a + "\nyanked = false\n\n"
+    s = s + "[[versions]]\nversion = \"0.1.0\"\ntag = \"v0.1.0\"\n"
+    s = s + "rev = \"" + rev_b() + "\"\ncapabilities = " + caps_b + "\nyanked = " + yanked_b + "\n"
+    return s
+}
+
+fn ev_rec(version, rev, actual, deps) {
+    let r = {}
+    r["version"] = version
+    r["rev"] = rev
+    r["actual_capabilities"] = actual
+    r["dependencies"] = deps
+    return r
+}
+
+fn ev_of(recs) {
+    let e = {}
+    e["versions"] = recs
+    return e
+}
+
+fn good_ev() {
+    return ev_of([ev_rec("0.2.0", rev_a(), [], []), ev_rec("0.1.0", rev_b(), [], [])])
+}
+
+fn joined(res) {
+    return str.join(res["errors"], " | ") + " || " + str.join(res["review_reasons"], " | ")
+}
+
+fn test_no_evidence_is_review_required() {
+    let res = registry.validate_package_toml(sample_valid_toml(), "toml", {})
+    crush_test.assert_true(res["ok"], "entry valid without evidence")
+    crush_test.assert_false(res["auto_merge_eligible"], "no evidence cannot auto-merge")
+    crush_test.assert_eq(res["gate"], "review-required", "gate review-required")
+    crush_test.assert_contains(joined(res), "no capability evidence for version `0.1.0`", "names missing evidence")
+}
+
+fn test_matching_zero_cap_evidence_auto_merges() {
+    let res = registry.validate_package_toml(entry_toml("nixpt", "[]", "false", "[]"), "toml", good_ev())
+    crush_test.assert_true(res["ok"], "valid with evidence: " + joined(res))
+    crush_test.assert_eq(len(res["review_reasons"]), 0, "no review reasons")
+    crush_test.assert_eq(res["gate"], "auto-merge", "gate auto-merge")
+    crush_test.assert_true(res["auto_merge_eligible"], "auto_merge_eligible true")
+}
+
+fn test_under_declared_is_error() {
+    let ev = ev_of([ev_rec("0.2.0", rev_a(), ["net.http"], []), ev_rec("0.1.0", rev_b(), [], [])])
+    let res = registry.validate_package_toml(entry_toml("nixpt", "[]", "false", "[]"), "toml", ev)
+    crush_test.assert_false(res["ok"], "under-declared fails")
+    crush_test.assert_false(res["auto_merge_eligible"], "no auto-merge on failure")
+    crush_test.assert_contains(joined(res), "version `0.2.0` uses undeclared capabilities: net.http", "names version and cap")
+}
+
+fn test_over_declared_is_review_reason() {
+    let res = registry.validate_package_toml(entry_toml("nixpt", "[\"fs.read\"]", "false", "[]"), "toml", good_ev())
+    crush_test.assert_true(res["ok"], "over-declared is not an error")
+    crush_test.assert_eq(res["gate"], "review-required", "needs review")
+    crush_test.assert_contains(joined(res), "version `0.2.0` declares unused capabilities: fs.read", "unused reason")
+}
+
+fn test_evidence_rev_mismatch_is_error() {
+    let ev = ev_of([ev_rec("0.2.0", rev_b(), [], []), ev_rec("0.1.0", rev_b(), [], [])])
+    let res = registry.validate_package_toml(entry_toml("nixpt", "[]", "false", "[]"), "toml", ev)
+    crush_test.assert_false(res["ok"], "rev mismatch fails")
+    crush_test.assert_contains(joined(res), "evidence rev", "mentions evidence rev")
+}
+
+fn test_owner_mismatch_is_review_reason() {
+    let res = registry.validate_package_toml(entry_toml("mallory", "[]", "false", "[]"), "toml", good_ev())
+    crush_test.assert_true(res["ok"], "owner mismatch is not an error")
+    crush_test.assert_eq(res["gate"], "review-required", "needs review")
+    crush_test.assert_contains(joined(res), "repo owner `mallory` differs from submitted_by `nixpt`", "owner reason")
+}
+
+fn test_older_version_under_declared_is_error() {
+    let ev = ev_of([ev_rec("0.2.0", rev_a(), [], []), ev_rec("0.1.0", rev_b(), ["fs.write"], [])])
+    let res = registry.validate_package_toml(entry_toml("nixpt", "[]", "false", "[]"), "toml", ev)
+    crush_test.assert_false(res["ok"], "older version checked too")
+    crush_test.assert_contains(joined(res), "version `0.1.0` uses undeclared capabilities: fs.write", "names older version")
+}
+
+fn test_yanked_version_ignored() {
+    let ev = ev_of([ev_rec("0.2.0", rev_a(), [], []), ev_rec("0.1.0", "0000000000000000000000000000000000000000", ["fs.write"], [])])
+    let res = registry.validate_package_toml(entry_toml("nixpt", "[]", "true", "[]"), "toml", ev)
+    crush_test.assert_true(res["ok"], "yanked version not checked: " + joined(res))
+    crush_test.assert_eq(res["gate"], "auto-merge", "yanked evidence ignored")
+    let ev2 = ev_of([ev_rec("0.2.0", rev_a(), [], [])])
+    let res2 = registry.validate_package_toml(entry_toml("nixpt", "[]", "true", "[]"), "toml", ev2)
+    crush_test.assert_eq(res2["gate"], "auto-merge", "yanked version needs no evidence record")
+}
+
+fn test_evidence_for_unknown_version_is_error() {
+    let ev = ev_of([ev_rec("0.2.0", rev_a(), [], []), ev_rec("0.1.0", rev_b(), [], []), ev_rec("9.9.9", rev_a(), [], [])])
+    let res = registry.validate_package_toml(entry_toml("nixpt", "[]", "false", "[]"), "toml", ev)
+    crush_test.assert_false(res["ok"], "unknown evidence version fails")
+    crush_test.assert_contains(joined(res), "9.9.9", "names version")
+}
+
+fn test_declared_caps_need_review_even_with_matching_evidence() {
+    let ev = ev_of([ev_rec("0.2.0", rev_a(), ["fs.read"], []), ev_rec("0.1.0", rev_b(), [], [])])
+    let res = registry.validate_package_toml(entry_toml("nixpt", "[\"fs.read\"]", "false", "[]"), "toml", ev)
+    crush_test.assert_true(res["ok"], "valid")
+    crush_test.assert_eq(res["gate"], "review-required", "caps need review")
+}
+
+fn test_parse_evidence_strict() {
+    let good = "[[versions]]\nversion = \"0.1.0\"\nrev = \"" + rev_a() + "\"\nactual_capabilities = []\ndependencies = []\n"
+    crush_test.assert_true(registry.parse_evidence(good)["ok"], "good evidence parses")
+    let extra = good + "bogus = 1\n"
+    crush_test.assert_false(registry.parse_evidence(extra)["ok"], "unknown key rejected")
+    let missing = "[[versions]]\nversion = \"0.1.0\"\nrev = \"" + rev_a() + "\"\n"
+    crush_test.assert_false(registry.parse_evidence(missing)["ok"], "missing fields rejected")
+    crush_test.assert_false(registry.parse_evidence("not = [valid")["ok"], "bad toml rejected")
+    crush_test.assert_false(registry.parse_evidence(good + "\n" + good)["ok"], "duplicate version rejected")
+}
+
+fn info_of(name, caps, actual, deps, with_ev) {
+    let v = {}
+    v["version"] = "1.0.0"
+    v["tag"] = "v1.0.0"
+    v["rev"] = rev_a()
+    v["capabilities"] = caps
+    v["yanked"] = false
+    let p = {}
+    p["name"] = name
+    p["versions"] = [v]
+    let info = {}
+    info["pkg"] = p
+    let ev = {}
+    if with_ev { ev = ev_of([ev_rec("1.0.0", rev_a(), actual, deps)]) }
+    info["evidence"] = ev
+    return info
+}
+
+fn test_transitive_zero_cap_chain_ok() {
+    let infos = {}
+    infos["a"] = info_of("a", [], [], ["b"], true)
+    infos["b"] = info_of("b", [], [], ["c"], true)
+    infos["c"] = info_of("c", [], [], [], true)
+    crush_test.assert_eq(len(registry.dependency_review_reasons("a", infos)), 0, "zero-cap chain has no reasons")
+    crush_test.assert_true(registry.is_transitive_zero_cap("a", infos, []), "a transitively zero-cap")
+}
+
+fn test_transitive_dep_with_caps_needs_review() {
+    let infos = {}
+    infos["a"] = info_of("a", [], [], ["b"], true)
+    infos["b"] = info_of("b", [], [], ["c"], true)
+    infos["c"] = info_of("c", ["fs.read"], ["fs.read"], [], true)
+    let rs = registry.dependency_review_reasons("a", infos)
+    crush_test.assert_eq(len(rs), 1, "one reason")
+    crush_test.assert_contains(rs[0], "dependency `b`", "names direct dep")
+}
+
+fn test_transitive_dep_without_evidence_needs_review() {
+    let infos = {}
+    infos["a"] = info_of("a", [], [], ["b"], true)
+    infos["b"] = info_of("b", [], [], [], false)
+    crush_test.assert_eq(len(registry.dependency_review_reasons("a", infos)), 1, "dep without evidence is not zero-cap")
+}
+
+fn test_transitive_unknown_dep_needs_review() {
+    let infos = {}
+    infos["a"] = info_of("a", [], [], ["ghost"], true)
+    let rs = registry.dependency_review_reasons("a", infos)
+    crush_test.assert_eq(len(rs), 1, "one reason")
+    crush_test.assert_contains(rs[0], "dependency `ghost` is not in the registry", "unknown dep reason")
+}
+
+fn test_transitive_cycle_terminates_and_needs_review() {
+    let infos = {}
+    infos["a"] = info_of("a", [], [], ["b"], true)
+    infos["b"] = info_of("b", [], [], ["a"], true)
+    let rs = registry.dependency_review_reasons("a", infos)
+    crush_test.assert_eq(len(rs), 1, "cycle yields a reason")
+    crush_test.assert_false(registry.is_transitive_zero_cap("a", infos, []), "cycle is not zero-cap")
+}
+
+fn test_add_review_reasons_flips_gate() {
+    let res = registry.validate_package_toml(entry_toml("nixpt", "[]", "false", "[]"), "toml", good_ev())
+    crush_test.assert_eq(res["gate"], "auto-merge", "starts auto-merge")
+    let res2 = registry.add_review_reasons(res, ["dependency `x` is not in the registry"])
+    crush_test.assert_eq(res2["gate"], "review-required", "extra reason flips gate")
+    crush_test.assert_false(res2["auto_merge_eligible"], "bool follows gate")
+}
+
 fn main() {
     let s = crush_test.suite_new("capsules-hub registry", "tests/src/main.crush")
-    crush_test.suite_test(s, "valid zero-cap auto-merge", test_valid_zero_cap_auto_merge)
-    crush_test.suite_test(s, "transitive cap blocks auto-merge", test_transitive_cap_blocks_auto_merge)
-    crush_test.suite_test(s, "undeclared cap rejected", test_undeclared_capability_rejected)
     crush_test.suite_test(s, "reserved name + bad sha + bad semver rejected", test_reserved_name_and_bad_sha_and_git_suffix_rejected)
     crush_test.suite_test(s, "yanked skipped + HTML XSS escaped", test_yanked_skipped_in_index_and_xss_escaped_in_html)
     crush_test.suite_test(s, "page shows dependencies block", test_page_shows_dependencies_block)
     crush_test.suite_test(s, "page snippet escapes hostile values", test_page_snippet_escapes_hostile_values)
     crush_test.suite_test(s, "page all-yanked fallback", test_page_all_yanked_fallback)
+    crush_test.suite_test(s, "no evidence is review-required", test_no_evidence_is_review_required)
+    crush_test.suite_test(s, "matching zero-cap evidence auto-merges", test_matching_zero_cap_evidence_auto_merges)
+    crush_test.suite_test(s, "under-declared is error", test_under_declared_is_error)
+    crush_test.suite_test(s, "over-declared is review reason", test_over_declared_is_review_reason)
+    crush_test.suite_test(s, "evidence rev mismatch is error", test_evidence_rev_mismatch_is_error)
+    crush_test.suite_test(s, "owner mismatch is review reason", test_owner_mismatch_is_review_reason)
+    crush_test.suite_test(s, "older version under-declared is error", test_older_version_under_declared_is_error)
+    crush_test.suite_test(s, "yanked version ignored", test_yanked_version_ignored)
+    crush_test.suite_test(s, "evidence for unknown version is error", test_evidence_for_unknown_version_is_error)
+    crush_test.suite_test(s, "declared caps need review", test_declared_caps_need_review_even_with_matching_evidence)
+    crush_test.suite_test(s, "evidence parsed strictly", test_parse_evidence_strict)
+    crush_test.suite_test(s, "transitive chain ok", test_transitive_zero_cap_chain_ok)
+    crush_test.suite_test(s, "transitive dep with caps", test_transitive_dep_with_caps_needs_review)
+    crush_test.suite_test(s, "transitive dep without evidence", test_transitive_dep_without_evidence_needs_review)
+    crush_test.suite_test(s, "transitive unknown dep", test_transitive_unknown_dep_needs_review)
+    crush_test.suite_test(s, "transitive cycle terminates", test_transitive_cycle_terminates_and_needs_review)
+    crush_test.suite_test(s, "add_review_reasons flips gate", test_add_review_reasons_flips_gate)
     crush_test.suite_run(s, "pretty", "")
 }
