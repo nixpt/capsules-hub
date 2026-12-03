@@ -89,7 +89,48 @@ fn test_yanked_skipped_in_index_and_xss_escaped_in_html() {
     crush_test.assert_contains(html, "&lt;script&gt;", "HTML escapes description")
     let phtml = registry.render_package_html(res["pkg"])
     crush_test.assert_contains(phtml, "YANKED: broken", "package page shows yank reason")
-    crush_test.assert_contains(phtml, "crush-pkg add semver@0.1.5", "install snippet pins non-yanked latest")
+    crush_test.assert_contains(phtml, "tag  = \"v0.1.5\"", "install snippet pins non-yanked latest tag")
+}
+
+fn fake_pkg(name, repo, yanked) {
+    let v = {}
+    v["version"] = "0.3.0"
+    v["tag"] = "v0.3.0"
+    v["rev"] = "cccccccccccccccccccccccccccccccccccccccc"
+    v["capabilities"] = []
+    v["yanked"] = yanked
+    let p = {}
+    p["name"] = name
+    p["repo"] = repo
+    p["description"] = "d"
+    p["license"] = "MIT"
+    p["versions"] = [v]
+    return p
+}
+
+fn test_page_shows_dependencies_block() {
+    let res = registry.validate_package_toml(sample_valid_toml(), "toml", [], true)
+    let phtml = registry.render_package_html(res["pkg"])
+    crush_test.assert_contains(phtml, "[[dependencies]]", "page has dependencies block")
+    crush_test.assert_contains(phtml, "toml-crush", "page has repo url")
+    crush_test.assert_contains(phtml, "v0.1.0", "page has latest tag")
+    crush_test.assert_contains(phtml, "Transitive dependencies are not resolved yet", "page has transitive note")
+    crush_test.assert_false(str.contains(phtml, "crush-pkg add"), "no crush-pkg add")
+}
+
+fn test_page_snippet_escapes_hostile_values() {
+    let phtml = registry.render_package_html(fake_pkg("a<b>&c", "https://x/<i>&y", false))
+    crush_test.assert_false(str.contains(phtml, "a<b>"), "raw < in name not emitted")
+    crush_test.assert_false(str.contains(phtml, "<i>"), "raw < in url not emitted")
+    crush_test.assert_contains(phtml, "a&lt;b&gt;&amp;c", "name escaped")
+    crush_test.assert_contains(phtml, "https://x/&lt;i&gt;&amp;y", "url escaped")
+}
+
+fn test_page_all_yanked_fallback() {
+    let phtml = registry.render_package_html(fake_pkg("gone", "https://example.com/gone", true))
+    crush_test.assert_contains(phtml, "No installable version (all yanked)", "fallback shown")
+    crush_test.assert_false(str.contains(phtml, "[[dependencies]]"), "no snippet when all yanked")
+    crush_test.assert_false(str.contains(phtml, "crush-pkg add"), "no crush-pkg add when all yanked")
 }
 
 fn main() {
@@ -99,5 +140,8 @@ fn main() {
     crush_test.suite_test(s, "undeclared cap rejected", test_undeclared_capability_rejected)
     crush_test.suite_test(s, "reserved name + bad sha + bad semver rejected", test_reserved_name_and_bad_sha_and_git_suffix_rejected)
     crush_test.suite_test(s, "yanked skipped + HTML XSS escaped", test_yanked_skipped_in_index_and_xss_escaped_in_html)
+    crush_test.suite_test(s, "page shows dependencies block", test_page_shows_dependencies_block)
+    crush_test.suite_test(s, "page snippet escapes hostile values", test_page_snippet_escapes_hostile_values)
+    crush_test.suite_test(s, "page all-yanked fallback", test_page_all_yanked_fallback)
     crush_test.suite_run(s, "pretty", "")
 }

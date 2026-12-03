@@ -409,11 +409,23 @@ fn render_package_html(p) {
     let versions = p["versions"]
     let lidx = resolve_latest_version(versions)
     let latest = "none"
+    let latest_tag = ""
     let cap_summary = "zero-capability (pure Crush)"
     if lidx >= 0 {
         let lv = versions[lidx]
         latest = lv["version"]
+        latest_tag = lv["tag"]
         if len(lv["capabilities"]) > 0 { cap_summary = str.join(lv["capabilities"], ", ") }
+    }
+    let install_html = "<p>No installable version (all yanked).</p>"
+    if lidx >= 0 {
+        let itpl = "<p>Add to your capsule.toml:</p><pre><code>[[dependencies]]\nname = \"{{name}}\"\ngit  = \"{{repo}}\"\ntag  = \"{{tag}}\"</code></pre>"
+        itpl = itpl + "<p><small>Transitive dependencies are not resolved yet: add the capsules this one depends on as well.</small></p>"
+        let ictx = {}
+        ictx["name"] = p["name"]
+        ictx["repo"] = p["repo"]
+        ictx["tag"] = latest_tag
+        install_html = template.template_render_html(itpl, ictx)
     }
     let rows = []
     let i = 0
@@ -445,8 +457,7 @@ fn render_package_html(p) {
     header_tpl = header_tpl + "<p><a href=\"../../index.html\">&larr; All capsules</a></p>"
     header_tpl = header_tpl + "<h1>{{name}} <small>v{{latest}}</small></h1><p>{{description}}</p>"
     header_tpl = header_tpl + "<p><strong>Repo:</strong> <a href=\"{{repo}}\">{{repo}}</a> &middot; <strong>License:</strong> {{license}} &middot; <strong>Capabilities:</strong> {{cap_summary}}</p>"
-    header_tpl = header_tpl + "<pre><code>crush-pkg add {{name}}@{{latest}}</code></pre>"
-    header_tpl = header_tpl + "<h2>Versions</h2><table><thead><tr><th>Version</th><th>Tag</th><th>Commit</th><th>Capabilities</th><th>Status</th></tr></thead><tbody>\n"
+    let versions_tpl = "<h2>Versions</h2><table><thead><tr><th>Version</th><th>Tag</th><th>Commit</th><th>Capabilities</th><th>Status</th></tr></thead><tbody>\n"
     let hctx = {}
     hctx["name"] = p["name"]
     hctx["latest"] = latest
@@ -454,6 +465,8 @@ fn render_package_html(p) {
     hctx["repo"] = p["repo"]
     hctx["license"] = p["license"]
     hctx["cap_summary"] = cap_summary
-    let head = template.template_render_html(header_tpl, hctx)
+    // install_html is already escaped via template_render_html; splice it in
+    // between two renders instead of a raw {{{ }}} tag.
+    let head = template.template_render_html(header_tpl, hctx) + install_html + template.template_render_html(versions_tpl, hctx)
     return head + str.join(rows, "\n") + "\n</tbody></table></body></html>\n"
 }
