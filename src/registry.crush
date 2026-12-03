@@ -305,24 +305,62 @@ fn add_review_reasons(res, extra) {
     return gate_result(res["ok"], res["errors"], reasons, res["pkg"], res["latest_index"])
 }
 
-// infos: map name -> {"pkg": parsed entry, "evidence": parsed evidence or {}}.
-// True iff `name`'s latest non-yanked version declares no caps, its evidence
-// for that version shows no actual caps and all its evidence dependencies are
-// registry packages that are themselves transitively zero-cap. Unknown names
-// and cycles (name already on `stack`) are not zero-cap.
-fn is_transitive_zero_cap(name, infos, stack) {
+// Parse a pinned dependency string `<name>@<40-hex-rev>` (splits on last `@`).
+fn parse_dep_pin(dep) {
+    let out = {}
+    out["ok"] = false
+    out["name"] = dep
+    out["rev"] = ""
+    let at = -1
+    let i = len(dep) - 1
+    while i >= 0 {
+        if dep[i] == "@" {
+            at = i
+            i = -1
+        } else {
+            i = i - 1
+        }
+    }
+    if at <= 0 { return out }
+    let dname = str.substring(dep, 0, at)
+    let drev = str.substring(dep, at + 1, len(dep))
+    if !is_valid_sha40(drev) { return out }
+    out["ok"] = true
+    out["name"] = dname
+    out["rev"] = drev
+    return out
+}
+
+// Index of the non-yanked version in `versions` matching `rev`, or -1.
+fn find_non_yanked_version_by_rev(versions, rev) {
+    let i = 0
+    while i < len(versions) {
+        let v = versions[i]
+        if !v["yanked"] && v["rev"] == rev { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+// True iff version `vidx` of `name` is non-yanked, declares no caps, has
+// matching CI evidence with no actual caps, and every pinned dependency
+// (`<dep>@<rev>`) matches a registered non-yanked version that is itself
+// transitively zero-cap. Unpinned deps, unknown names, unregistered/yanked
+// revs, and cycles (name already on `stack`) are not zero-cap.
+fn is_version_transitive_zero_cap(name, vidx, infos, stack) {
     if reg_arr_has(stack, name) { return false }
     if !reg_map_has(infos, name) { return false }
     let info = infos[name]
     let versions = info["pkg"]["versions"]
-    let lidx = resolve_latest_version(versions)
-    if lidx < 0 { return false }
-    let lv = versions[lidx]
+    if vidx < 0 || vidx >= len(versions) { return false }
+    let lv = versions[vidx]
+    if lv["yanked"] { return false }
     if len(lv["capabilities"]) > 0 { return false }
     let ev = info["evidence"]
     let ei = evidence_index(ev, lv["version"])
     if ei < 0 { return false }
     let rec = ev["versions"][ei]
+    if rec["rev"] != lv["rev"] { return false }
     if len(rec["actual_capabilities"]) > 0 { return false }
     let next_stack = []
     let k = 0
@@ -334,34 +372,66 @@ fn is_transitive_zero_cap(name, infos, stack) {
     let deps = rec["dependencies"]
     let d = 0
     while d < len(deps) {
-        if !is_transitive_zero_cap(deps[d], infos, next_stack) { return false }
+        let pin = parse_dep_pin(deps[d])
+        if !pin["ok"] { return false }
+        let dname = pin["name"]
+        let drev = pin["rev"]
+        if !reg_map_has(infos, dname) { return false }
+        let dvidx = find_non_yanked_version_by_rev(infos[dname]["pkg"]["versions"], drev)
+        if dvidx < 0 { return false }
+        if !is_version_transitive_zero_cap(dname, dvidx, infos, next_stack) { return false }
         d = d + 1
     }
     return true
 }
 
-// Review reasons for the dependencies of `name` (latest non-yanked version's
-// evidence). Empty when there is no evidence (that is reported elsewhere).
+// infos: map name -> {"pkg": parsed entry, "evidence": parsed evidence or {}}.
+// True iff `name`'s latest non-yanked version is transitively zero-cap.
+fn is_transitive_zero_cap(name, infos, stack) {
+    if !reg_map_has(infos, name) { return false }
+    let lidx = resolve_latest_version(infos[name]["pkg"]["versions"])
+    if lidx < 0 { return false }
+    return is_version_transitive_zero_cap(name, lidx, infos, stack)
+}
+
+// Review reasons for the dependencies of `name` across all non-yanked versions
+// that have evidence. Empty when there is no evidence (reported elsewhere).
 fn dependency_review_reasons(name, infos) {
     let reasons = []
     if !reg_map_has(infos, name) { return reasons }
     let info = infos[name]
     let versions = info["pkg"]["versions"]
-    let lidx = resolve_latest_version(versions)
-    if lidx < 0 { return reasons }
     let ev = info["evidence"]
-    let ei = evidence_index(ev, versions[lidx]["version"])
-    if ei < 0 { return reasons }
-    let deps = ev["versions"][ei]["dependencies"]
-    let d = 0
-    while d < len(deps) {
-        let dep = deps[d]
-        if !reg_map_has(infos, dep) {
-            reasons.push("dependency `" + dep + "` is not in the registry")
-        } else if !is_transitive_zero_cap(dep, infos, [name]) {
-            reasons.push("dependency `" + dep + "` is not transitively zero-capability")
+    let vi = 0
+    while vi < len(versions) {
+        let v = versions[vi]
+        if !v["yanked"] {
+            let ei = evidence_index(ev, v["version"])
+            if ei >= 0 {
+                let deps = ev["versions"][ei]["dependencies"]
+                let d = 0
+                while d < len(deps) {
+                    let dep = deps[d]
+                    let pin = parse_dep_pin(dep)
+                    if !pin["ok"] {
+                        reasons.push("dependency `" + dep + "` has no pinned rev")
+                    } else if !reg_map_has(infos, pin["name"]) {
+                        reasons.push("dependency `" + pin["name"] + "` is not in the registry")
+                    } else {
+                        let dname = pin["name"]
+                        let drev = pin["rev"]
+                        let dvidx = find_non_yanked_version_by_rev(infos[dname]["pkg"]["versions"], drev)
+                        if dvidx < 0 {
+                            reasons.push("dependency `" + dname + "` rev `" + drev + "` is not a registered non-yanked version")
+                        } else if !is_version_transitive_zero_cap(dname, dvidx, infos, [name]) {
+                            reasons.push("dependency `" + dname + "` rev `" + drev + "` is not transitively zero-capability")
+                        }
+                    }
+                    d = d + 1
+                }
+            }
         }
-        d = d + 1
+        vi = vi + 1
     }
     return reasons
 }

@@ -1,3 +1,6 @@
+# Advisory gate under `pull_request` (read-only permissions; label only, captain
+# merges). Do NOT invoke from `pull_request_target` without checking out the PR
+# head explicitly and disabling shared `actions/cache`.
 name: Validate capsules registry (REG-4)
 
 on:
@@ -63,9 +66,11 @@ jobs:
           path: ~/.cargo/bin/crush-pkg
           key: ${{ runner.os }}-crush-pkg-${{ inputs.crush_pkg_version }}
 
-      - name: Install crush-pkg ${{ inputs.crush_pkg_version }}
+      - name: Install crush-pkg
         if: steps.cache-crush-pkg.outputs.cache-hit != 'true'
-        run: cargo install crush-pkg --version "${{ inputs.crush_pkg_version }}" --locked
+        env:
+          CRUSH_PKG_VERSION: ${{ inputs.crush_pkg_version }}
+        run: cargo install crush-pkg --version "$CRUSH_PKG_VERSION" --locked
 
       - name: Collect capability & dependency evidence (CI-owned)
         env:

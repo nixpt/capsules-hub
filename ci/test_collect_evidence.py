@@ -71,7 +71,25 @@ class CollectEvidenceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             ce.parse_check_ndjson(bad, "", [], [], 1)
 
-    def test_map_lock_dependencies_matches_by_url_and_keeps_unmatched(self) -> None:
+        # 5. Non-JSON fatal error on stderr is NOT swallowed even alongside E-CAPS
+        with self.assertRaises(RuntimeError):
+            ce.parse_check_ndjson(ndjson, "crush-pkg[E-BUILDER]: failed to compile\n", [], [], 1)
+
+    def test_validate_repo_and_tag_rejects_file_and_non_github(self) -> None:
+        ce.validate_repo_and_tag("https://github.com/nixpt/toml-crush", "v0.1.0")
+        for bad_repo in [
+            "file:///tmp/evil",
+            "/etc/passwd",
+            "https://github.com/nixpt/toml-crush.git",
+            "https://evil.example/nixpt/toml-crush",
+            "--upload-pack=evil",
+        ]:
+            with self.assertRaises(RuntimeError):
+                ce.validate_repo_and_tag(bad_repo, "v0.1.0")
+        with self.assertRaises(RuntimeError):
+            ce.validate_repo_and_tag("https://github.com/nixpt/toml-crush", "--bad-tag")
+
+    def test_map_lock_dependencies_matches_by_url_and_preserves_rev(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             (d / "capsule.lock").write_text(
@@ -95,7 +113,10 @@ class CollectEvidenceTests(unittest.TestCase):
             repo_index = {"https://github.com/nixpt/toml-crush": "toml"}
             self.assertEqual(
                 ce.map_lock_dependencies(d, repo_index),
-                ["https://github.com/other/unlisted-lib", "toml"],
+                [
+                    "https://github.com/other/unlisted-lib@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "toml@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ],
             )
 
     def test_checkout_and_verify_tag_matches_and_rejects_mismatch(self) -> None:
@@ -110,15 +131,23 @@ class CollectEvidenceTests(unittest.TestCase):
             git(repo, "tag", "-a", "v0.1.0", "-m", "v0.1.0")
             sha = git(repo, "rev-parse", "HEAD")
 
-            # Matching tag -> rev succeeds
+            # Production default rejects file:// protocol before invoking git
+            with self.assertRaises(RuntimeError):
+                ce.checkout_and_verify_tag(f"file://{repo}", "v0.1.0", sha, root / "co-deny")
+
+            # Matching tag -> rev succeeds when file protocol is explicitly opted in for tests
             dest = root / "co-ok"
-            ce.checkout_and_verify_tag(f"file://{repo}", "v0.1.0", sha, dest)
+            ce.checkout_and_verify_tag(
+                f"file://{repo}", "v0.1.0", sha, dest, allow_file_protocol=True
+            )
             self.assertTrue((dest / "hello.txt").is_file())
 
             # Mismatched rev fails loudly
             wrong_sha = ("0" if sha[0] != "0" else "1") + sha[1:]
             with self.assertRaises(RuntimeError) as ctx:
-                ce.checkout_and_verify_tag(f"file://{repo}", "v0.1.0", wrong_sha, root / "co-bad")
+                ce.checkout_and_verify_tag(
+                    f"file://{repo}", "v0.1.0", wrong_sha, root / "co-bad", allow_file_protocol=True
+                )
             self.assertIn("resolves to", str(ctx.exception))
 
 

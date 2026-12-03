@@ -90,9 +90,9 @@ Capability evidence is a file `<evidence_dir>/<name>.toml`:
 ```toml
 [[versions]]
 version = "0.1.0"
-rev = "<40-hex commit SHA>"        # must equal the entry's rev for that version
-actual_capabilities = ["fs.read"]  # what `crush-pkg check` found at that rev
-dependencies = ["toml"]            # registry packages it depends on (may be empty)
+rev = "<40-hex commit SHA>"          # must equal the entry's rev for that version
+actual_capabilities = ["fs.read"]    # what `crush-pkg check` found at that rev
+dependencies = ["toml@<40-hex rev>"] # pinned registry deps (`<name>@<rev>`, may be empty)
 ```
 
 It is validated strictly; a malformed file fails that package. It must be
@@ -112,28 +112,34 @@ is valid and none of these review reasons apply:
 - a non-yanked version has no evidence record;
 - a non-yanked version declares or uses capabilities, or declares unused ones;
 - the repo owner differs from `submitted_by`;
-- a dependency listed in the evidence is not in the registry, or is not
-  transitively zero-capability (latest non-yanked version declares and uses no
-  capabilities and all its own evidence dependencies qualify; cycles do not).
+- a dependency listed in the evidence is missing a pinned `@<40-hex rev>`, is
+  not in the registry, pins a `rev` that does not match a registered non-yanked
+  version, or that exact pinned version is not transitively zero-capability
+  (declares and uses no capabilities and all its own pinned evidence
+  dependencies qualify; cycles do not).
 
 ## Registry CI (REG-4)
 
 Requires `crush-pkg >= 0.13.0` (which pins both direct and transitive git
 dependencies in `capsule.lock`, `crush-ast#614`).
 
-- **Evidence collector (`ci/collect_evidence.py`)**: for each target
-  `packages/<name>.toml`, fetches every non-yanked `tag`, fails if the tag does
-  not peel to `rev`, runs `crush-pkg check --message-format json`, and maps
-  `capsule.lock` `[[git]]` entries to registry package names by normalized
-  `repo` URL (stripping trailing `/` and `.git`). Lock entries whose URL does
-  not match any registry package are recorded verbatim by normalized URL so the
+- **Evidence collector (`ci/collect_evidence.py`)**: validates `repo` against
+  canonical `https://github.com/<owner>/<repo>` (no `.git`, no `file://`) and
+  passes `-c protocol.allow=never -c protocol.https.allow=always` to `git`
+  before fetching every non-yanked `tag`. Fails if the tag does not peel to
+  `rev`, runs `crush-pkg check --message-format json`, and maps `capsule.lock`
+  `[[git]]` entries to `<registry-name>@<rev>` by normalized `repo` URL
+  (stripping trailing `/` and `.git`). Lock entries whose URL does not match
+  any registry package are recorded verbatim as `<normalized-url>@<rev>` so the
   hub flags them as not in the registry and requires human review.
 - **Reusable workflow (`.github/workflows/validate-registry.yml`)**: called from
-  `nixpt/capsules` PRs and `main` deploys. Pinned to `crush-pkg 0.13.0` by
-  default, writes evidence into CI-owned `reg4-evidence/` under
+  `nixpt/capsules` PRs (`pull_request` with `contents: read` — advisory gate
+  only; label only, captain merges) and `main` deploys. Pinned to `crush-pkg
+  0.13.0` by default, writes evidence into CI-owned `reg4-evidence/` under
   `$GITHUB_WORKSPACE` (never read from the submitter's PR), runs the hub with
   paths relative to `--fs-root`, and outputs `gate` (`auto-merge` or
-  `review-required`) + `summary`.
+  `review-required`) + `summary`. Do not call from `pull_request_target` with
+  shared `actions/cache`.
 - **Running locally** (paths passed to `capsules-hub` must be relative to
   `--fs-root`):
 

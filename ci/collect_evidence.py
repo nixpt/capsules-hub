@@ -30,6 +30,22 @@ RE_UNUSED = re.compile(
     r"\[capabilities\] required declares `([^`]+)`, which the program never uses"
 )
 RE_FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+RE_CANONICAL_GITHUB_REPO = re.compile(
+    r"^https://github\.com/[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$"
+)
+RE_SAFE_TAG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+
+
+def validate_repo_and_tag(repo: str, tag: str, *, allow_file_protocol: bool = False) -> None:
+    """Validate `repo` and `tag` before invoking git (prevents file://, option injection)."""
+    if not RE_SAFE_TAG.match(tag):
+        raise RuntimeError(f"unsafe or invalid tag `{tag}`")
+    if allow_file_protocol and repo.startswith("file://"):
+        return
+    if repo.endswith(".git") or not RE_CANONICAL_GITHUB_REPO.match(repo):
+        raise RuntimeError(
+            f"invalid repo URL `{repo}`: expected canonical https://github.com/<owner>/<repo> (no .git)"
+        )
 
 
 def normalize_git_url(url: str) -> str:
@@ -72,16 +88,40 @@ def run_cmd(
     )
 
 
-def checkout_and_verify_tag(repo: str, tag: str, expected_rev: str, dest: Path) -> None:
+def checkout_and_verify_tag(
+    repo: str,
+    tag: str,
+    expected_rev: str,
+    dest: Path,
+    *,
+    allow_file_protocol: bool = False,
+) -> None:
     """Fetch `tag` from `repo`, verify it peels to `expected_rev`, and check it out."""
+    validate_repo_and_tag(repo, tag, allow_file_protocol=allow_file_protocol)
     if not RE_FULL_SHA.match(expected_rev):
         raise RuntimeError(f"invalid rev `{expected_rev}` (expected 40-char lowercase hex)")
+
+    proto_flags = (
+        ["-c", "protocol.allow=never", "-c", "protocol.file.allow=always"]
+        if allow_file_protocol
+        else ["-c", "protocol.allow=never", "-c", "protocol.https.allow=always"]
+    )
 
     dest.mkdir(parents=True, exist_ok=True)
     for args in (
         ["git", "init", "-q"],
-        ["git", "remote", "add", "origin", repo],
-        ["git", "fetch", "-q", "--depth", "1", "origin", f"refs/tags/{tag}:refs/tags/{tag}"],
+        ["git", "remote", "add", "--", "origin", repo],
+        [
+            "git",
+            *proto_flags,
+            "fetch",
+            "-q",
+            "--depth",
+            "1",
+            "--",
+            "origin",
+            f"refs/tags/{tag}:refs/tags/{tag}",
+        ],
     ):
         r = run_cmd(args, cwd=dest)
         if r.returncode != 0:
@@ -145,6 +185,16 @@ def parse_check_ndjson(
 
     if other_errors:
         raise RuntimeError("crush-pkg check failed: " + "; ".join(other_errors))
+    # Never swallow non-JSON fatal errors on stderr even if E-CAPS errors were also emitted.
+    non_json_stderr = [
+        l.strip()
+        for l in stderr.splitlines()
+        if l.strip()
+        and not l.strip().startswith("{")
+        and ("error" in l.lower() or "crush-pkg[E-" in l)
+    ]
+    if returncode != 0 and non_json_stderr:
+        raise RuntimeError("crush-pkg check failed: " + "; ".join(non_json_stderr))
     if returncode != 0 and not undeclared:
         detail = (stderr.strip() or stdout.strip() or f"exit {returncode}")
         raise RuntimeError(f"crush-pkg check exited {returncode}: {detail}")
@@ -168,10 +218,11 @@ def read_declared_caps(checkout_dir: Path) -> tuple[list[str], list[str]]:
 
 
 def map_lock_dependencies(checkout_dir: Path, repo_index: dict[str, str]) -> list[str]:
-    """Read `capsule.lock` and map each `[[git]]` URL to its registry package name.
+    """Read `capsule.lock` and emit `<registry-name>@<rev>` for each `[[git]]` entry.
 
-    Unmatched URLs are returned verbatim (normalized) so the hub flags them as
-    `not in the registry` and requires human review.
+    Unmatched URLs are emitted as `<normalized-url>@<rev>` so the hub flags them
+    as not in the registry and requires human review. The pinned `rev` is always
+    carried so the hub checks the exact locked commit, never just latest.
     """
     lock_path = checkout_dir / "capsule.lock"
     if not lock_path.is_file():
@@ -180,10 +231,15 @@ def map_lock_dependencies(checkout_dir: Path, repo_index: dict[str, str]) -> lis
     deps: set[str] = set()
     for entry in lock.get("git", []):
         url = entry.get("url")
+        rev = entry.get("rev")
         if not isinstance(url, str):
             continue
         norm = normalize_git_url(url)
-        deps.add(repo_index.get(norm, norm))
+        target = repo_index.get(norm, norm)
+        if isinstance(rev, str) and RE_FULL_SHA.match(rev.lower()):
+            deps.add(f"{target}@{rev.lower()}")
+        else:
+            deps.add(target)
     return sorted(deps)
 
 
