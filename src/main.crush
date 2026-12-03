@@ -1,7 +1,17 @@
 // capsules-hub/src/main.crush — Build index.json + static site from packages/*.toml
+// usage: [packages_dir] [out_dir] [evidence_dir]
 
 import toml
 import registry
+
+fn reg_has(arr, target) {
+    let i = 0
+    while i < len(arr) {
+        if arr[i] == target { return true }
+        i = i + 1
+    }
+    return false
+}
 
 fn main() {
     let args = sys.args()
@@ -9,38 +19,62 @@ fn main() {
     let out_dir = "dist"
     if len(args) >= 1 { pkg_dir = args[0] }
     if len(args) >= 2 { out_dir = args[1] }
+    let evidence_dir = ""
+    if len(args) >= 3 { evidence_dir = args[2] }
     let files = fs.list(pkg_dir)
+    let ev_files = []
+    if len(evidence_dir) > 0 && fs.exists(evidence_dir) { ev_files = fs.list(evidence_dir) }
     let valid_pkgs = []
+    let results = []
+    let names = []
+    let infos = {}
     let failed = 0
 
+    // Pass 1: validate every entry against its CI evidence (if any).
     let i = 0
     while i < len(files) {
         let fname = files[i]
         if str.ends_with(fname, ".toml") {
             let stem = str.substring(fname, 0, len(fname) - 5)
-            let path = pkg_dir + "/" + fname
-            let text = fs.read(path)
-            // Demo mode: pass declared caps as actual_caps for local build
-            let parsed = toml.toml_parse(text)
-            let demo_caps = []
-            if parsed["ok"] {
-                let p = parsed["value"]
-                let vs = p["versions"]
-                let lidx = registry.resolve_latest_version(vs)
-                if lidx >= 0 { demo_caps = vs[lidx]["capabilities"] }
+            let text = fs.read(pkg_dir + "/" + fname)
+            let evidence = {}
+            let ev_errors = []
+            if reg_has(ev_files, fname) {
+                let pe = registry.parse_evidence(fs.read(evidence_dir + "/" + fname))
+                if pe["ok"] { evidence = pe["value"] } else { ev_errors = pe["errors"] }
             }
-            let res = registry.validate_package_toml(text, stem, demo_caps, true)
-            if res["ok"] {
-                let gate = "review-required"
-                if res["auto_merge_eligible"] { gate = "auto-merge(zero-cap)" }
-                io.print("OK   " + stem + " [" + gate + "]")
-                valid_pkgs.push(res["pkg"])
-            } else {
-                io.print("FAIL " + stem + ": " + str.join(res["errors"], "; "))
+            if len(ev_errors) > 0 {
+                io.print("FAIL " + stem + ": " + str.join(ev_errors, "; "))
                 failed = failed + 1
+            } else {
+                let res = registry.validate_package_toml(text, stem, evidence)
+                if res["ok"] {
+                    results.push(res)
+                    names.push(stem)
+                    let info = {}
+                    info["pkg"] = res["pkg"]
+                    info["evidence"] = evidence
+                    infos[res["pkg"]["name"]] = info
+                } else {
+                    io.print("FAIL " + stem + ": " + str.join(res["errors"], "; "))
+                    failed = failed + 1
+                }
             }
         }
         i = i + 1
+    }
+
+    // Pass 2: transitive zero-cap needs the whole registry.
+    let r = 0
+    while r < len(results) {
+        let res = registry.add_review_reasons(results[r], registry.dependency_review_reasons(results[r]["pkg"]["name"], infos))
+        if res["gate"] == "auto-merge" {
+            io.print("OK   " + names[r] + " [auto-merge]")
+        } else {
+            io.print("OK   " + names[r] + " [review-required: " + str.join(res["review_reasons"], "; ") + "]")
+        }
+        valid_pkgs.push(res["pkg"])
+        r = r + 1
     }
 
     if failed > 0 {
