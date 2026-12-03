@@ -2,3 +2,6 @@ dist/
 dist-real/
 target/
 **/target/
+
+__pycache__/
+*.pyc
