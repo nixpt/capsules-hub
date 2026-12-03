@@ -1,0 +1,67 @@
+// capsules-hub/src/main.crush — Build index.json + static site from packages/*.toml
+
+import toml
+import registry
+
+fn main() {
+    let args = sys.args()
+    let pkg_dir = "sample-registry/packages"
+    let out_dir = "dist"
+    if len(args) >= 1 { pkg_dir = args[0] }
+    if len(args) >= 2 { out_dir = args[1] }
+    let files = fs.list(pkg_dir)
+    let valid_pkgs = []
+    let failed = 0
+
+    let i = 0
+    while i < len(files) {
+        let fname = files[i]
+        if str.ends_with(fname, ".toml") {
+            let stem = str.substring(fname, 0, len(fname) - 5)
+            let path = pkg_dir + "/" + fname
+            let text = fs.read(path)
+            // Demo mode: pass declared caps as actual_caps for local build
+            let parsed = toml.toml_parse(text)
+            let demo_caps = []
+            if parsed["ok"] {
+                let p = parsed["value"]
+                let vs = p["versions"]
+                let lidx = registry.resolve_latest_version(vs)
+                if lidx >= 0 { demo_caps = vs[lidx]["capabilities"] }
+            }
+            let res = registry.validate_package_toml(text, stem, demo_caps, true)
+            if res["ok"] {
+                let gate = "review-required"
+                if res["auto_merge_eligible"] { gate = "auto-merge(zero-cap)" }
+                io.print("OK   " + stem + " [" + gate + "]")
+                valid_pkgs.push(res["pkg"])
+            } else {
+                io.print("FAIL " + stem + ": " + str.join(res["errors"], "; "))
+                failed = failed + 1
+            }
+        }
+        i = i + 1
+    }
+
+    if failed > 0 {
+        io.print("Aborting build: " + conv.to_str(failed) + " package(s) failed validation")
+        return
+    }
+
+    fs.mkdir(out_dir)
+    fs.mkdir(out_dir + "/p")
+    let index_json = registry.build_index_json(valid_pkgs)
+    fs.write(out_dir + "/index.json", index_json)
+    fs.write(out_dir + "/index.html", registry.render_index_html(valid_pkgs))
+
+    let j = 0
+    while j < len(valid_pkgs) {
+        let p = valid_pkgs[j]
+        let pdir = out_dir + "/p/" + p["name"]
+        fs.mkdir(pdir)
+        fs.write(pdir + "/index.html", registry.render_package_html(p))
+        j = j + 1
+    }
+
+    io.print("Built " + out_dir + "/index.json + " + out_dir + "/index.html + " + conv.to_str(len(valid_pkgs)) + " package pages")
+}

@@ -1,0 +1,14 @@
+name = "toml"
+repo = "https://github.com/nixpt/toml-crush"
+description = "Zero-capability TOML parser in pure Crush"
+license = "MIT OR Apache-2.0"
+category = "parsing"
+submitted_by = "nixpt"
+
+[[versions]]
+version = "0.1.0"
+tag = "v0.1.0"
+rev = "be4ec31000000000000000000000000000000000"
+min_crush = "0.11.2"
+capabilities = []
+yanked = false

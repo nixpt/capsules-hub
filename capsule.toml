@@ -1,0 +1,29 @@
+[package]
+name = "capsules-hub"
+version = "0.1.0"
+edition = "2026"
+description = "Crush capsule registry validator, index builder, and static site generator (written in Crush)"
+entry = "src/main.crush"
+
+[capabilities]
+required = ["fs.read", "fs.write", "fs.list", "fs.mkdir"]
+
+[[dependencies]]
+name = "toml"
+path = "../toml-crush"
+
+[[dependencies]]
+name = "semver"
+path = "../semver-crush"
+
+[[dependencies]]
+name = "schema"
+path = "../schema-crush"
+
+[[dependencies]]
+name = "template"
+path = "../template-crush"
+
+[[dependencies]]
+name = "crush_test"
+path = "../crush-test"

@@ -1,0 +1,23 @@
+name = "semver"
+repo = "https://github.com/nixpt/semver-crush"
+description = "SemVer 2.0 parser, comparator, and range matcher in pure Crush"
+license = "MIT OR Apache-2.0"
+category = "utilities"
+submitted_by = "nixpt"
+
+[[versions]]
+version = "0.1.0"
+tag = "v0.1.0"
+rev = "2379153000000000000000000000000000000000"
+min_crush = "0.11.2"
+capabilities = []
+yanked = true
+yank_reason = "superseded by 0.1.1 range fix"
+
+[[versions]]
+version = "0.1.1"
+tag = "v0.1.1"
+rev = "2379153111111111111111111111111111111111"
+min_crush = "0.11.2"
+capabilities = []
+yanked = false

@@ -1,0 +1,28 @@
+[package]
+name = "capsules-hub-tests"
+version = "0.1.0"
+edition = "2026"
+entry = "src/main.crush"
+
+[capabilities]
+required = []
+
+[[dependencies]]
+name = "toml"
+path = "../../toml-crush"
+
+[[dependencies]]
+name = "semver"
+path = "../../semver-crush"
+
+[[dependencies]]
+name = "schema"
+path = "../../schema-crush"
+
+[[dependencies]]
+name = "template"
+path = "../../template-crush"
+
+[[dependencies]]
+name = "crush_test"
+path = "../../crush-test"

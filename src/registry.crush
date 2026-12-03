@@ -1,0 +1,459 @@
+// capsules-hub/src/registry.crush — Zero-capability registry validator,
+// index.json generator, and static site renderer written in pure Crush.
+
+import toml
+import semver
+import schema
+import template
+
+fn reg_map_has(m, key) {
+    return toml.map_has(m, key)
+}
+
+fn reg_arr_has(arr, target) {
+    let i = 0
+    while i < len(arr) {
+        if arr[i] == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn is_lower_ascii(ch) {
+    let c = conv.ord(ch)
+    return c >= 97 && c <= 122
+}
+
+fn is_digit_ascii(ch) {
+    let c = conv.ord(ch)
+    return c >= 48 && c <= 57
+}
+
+fn is_hex_lower_or_digit(ch) {
+    let c = conv.ord(ch)
+    return (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+}
+
+fn is_valid_pkg_name(name) {
+    let n = len(name)
+    if n < 3 || n > 48 { return false }
+    if !is_lower_ascii(name[0]) { return false }
+    let i = 1
+    while i < n {
+        let ch = name[i]
+        if !is_lower_ascii(ch) && !is_digit_ascii(ch) && ch != "-" && ch != "_" {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn is_reserved_name(name) {
+    let reserved = ["std", "core", "io", "fs", "net", "math", "str", "conv", "crypto", "time", "crush", "map", "arr", "array", "json", "env", "sys", "async", "task", "http", "tcp"]
+    return reg_arr_has(reserved, name)
+}
+
+fn is_valid_sha40(rev) {
+    if len(rev) != 40 { return false }
+    let i = 0
+    while i < 40 {
+        if !is_hex_lower_or_digit(rev[i]) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn is_valid_github_url(url) {
+    if !str.starts_with(url, "https://github.com/") { return false }
+    if str.ends_with(url, ".git") { return false }
+    let rest = str.substring(url, 19, len(url))
+    let parts = str.split(rest, "/")
+    if len(parts) != 2 { return false }
+    if len(parts[0]) == 0 || len(parts[1]) == 0 { return false }
+    return true
+}
+
+fn allowed_categories() {
+    return ["parsing", "crypto", "utilities", "testing", "cli", "data", "web", "templates", "graphics", "system", "ai"]
+}
+
+fn build_package_schema() {
+    let ver_fields = {}
+    ver_fields["version"] = schema.s_string()
+    ver_fields["tag"] = schema.s_string()
+    ver_fields["rev"] = schema.s_string()
+    ver_fields["min_crush"] = schema.s_string()
+    ver_fields["capabilities"] = schema.s_array(schema.s_string())
+    ver_fields["yanked"] = schema.s_bool()
+    ver_fields["yank_reason"] = schema.s_string()
+    ver_fields["tree_sha256"] = schema.s_string()
+    ver_fields["sig"] = schema.s_string()
+    let ver_req = ["version", "tag", "rev", "capabilities", "yanked"]
+    let ver_schema = schema.s_strict(schema.s_object(ver_fields, ver_req))
+
+    let pkg_fields = {}
+    pkg_fields["name"] = schema.s_string()
+    pkg_fields["repo"] = schema.s_string()
+    pkg_fields["description"] = schema.s_string()
+    pkg_fields["license"] = schema.s_string()
+    pkg_fields["category"] = schema.s_enum(allowed_categories())
+    pkg_fields["submitted_by"] = schema.s_string()
+    pkg_fields["public_key"] = schema.s_string()
+    pkg_fields["versions"] = schema.s_min(schema.s_array(ver_schema), 1)
+    let pkg_req = ["name", "repo", "description", "license", "category", "submitted_by", "versions"]
+    return schema.s_strict(schema.s_object(pkg_fields, pkg_req))
+}
+
+fn diff_capabilities(declared, actual) {
+    let missing = []
+    let extra = []
+    let i = 0
+    while i < len(actual) {
+        if !reg_arr_has(declared, actual[i]) { missing.push(actual[i]) }
+        i = i + 1
+    }
+    let j = 0
+    while j < len(declared) {
+        if !reg_arr_has(actual, declared[j]) { extra.push(declared[j]) }
+        j = j + 1
+    }
+    let out = {}
+    out["ok"] = len(missing) == 0 && len(extra) == 0
+    out["missing"] = missing
+    out["extra"] = extra
+    return out
+}
+
+fn validate_package_toml(text, expected_name, actual_caps, transitive_zero_cap) {
+    let errors = []
+    let parsed = toml.toml_parse(text)
+    if !parsed["ok"] {
+        errors.push("toml parse error: " + parsed["error"])
+        let fail_out = {}
+        fail_out["ok"] = false
+        fail_out["errors"] = errors
+        fail_out["auto_merge_eligible"] = false
+        fail_out["pkg"] = {}
+        return fail_out
+    }
+    let pkg = parsed["value"]
+    let sres = schema.schema_validate(build_package_schema(), pkg)
+    if !sres["ok"] {
+        let serrs = sres["errors"]
+        let i = 0
+        while i < len(serrs) {
+            let e = serrs[i]
+            errors.push("schema " + e["path"] + ": " + e["message"])
+            i = i + 1
+        }
+        let sfail = {}
+        sfail["ok"] = false
+        sfail["errors"] = errors
+        sfail["auto_merge_eligible"] = false
+        sfail["pkg"] = pkg
+        return sfail
+    }
+
+    let name = pkg["name"]
+    if len(expected_name) > 0 && name != expected_name {
+        errors.push("package name `" + name + "` does not match filename `" + expected_name + ".toml`")
+    }
+    if !is_valid_pkg_name(name) {
+        errors.push("invalid package name `" + name + "` (must match ^[a-z][a-z0-9_-]{2,47}$)")
+    }
+    if is_reserved_name(name) {
+        errors.push("package name `" + name + "` is reserved")
+    }
+    if !is_valid_github_url(pkg["repo"]) {
+        errors.push("repo must be canonical https://github.com/<owner>/<repo> without .git")
+    }
+
+    let versions = pkg["versions"]
+    let seen_vers = []
+    let any_caps = false
+    let latest_ver_idx = -1
+    let latest_sv = {}
+
+    let vi = 0
+    while vi < len(versions) {
+        let v = versions[vi]
+        let vstr = v["version"]
+        if reg_arr_has(seen_vers, vstr) {
+            errors.push("duplicate version `" + vstr + "`")
+        } else {
+            seen_vers.push(vstr)
+        }
+        let sv = semver.semver_parse(vstr)
+        if !sv["ok"] {
+            errors.push("invalid semver `" + vstr + "`: " + sv["error"])
+        } else {
+            if !v["yanked"] {
+                if latest_ver_idx < 0 {
+                    latest_ver_idx = vi
+                    latest_sv = sv["value"]
+                } else {
+                    if semver.semver_cmp(sv["value"], latest_sv) > 0 {
+                        latest_ver_idx = vi
+                        latest_sv = sv["value"]
+                    }
+                }
+            }
+        }
+        if !is_valid_sha40(v["rev"]) {
+            errors.push("version `" + vstr + "` rev must be a full 40-char lowercase hex commit SHA")
+        }
+        if len(v["tag"]) == 0 {
+            errors.push("version `" + vstr + "` tag must be non-empty")
+        }
+        let vcaps = v["capabilities"]
+        if len(vcaps) > 0 { any_caps = true }
+        vi = vi + 1
+    }
+
+    let check_idx = latest_ver_idx
+    if check_idx < 0 && len(versions) > 0 { check_idx = len(versions) - 1 }
+    if check_idx >= 0 {
+        let latest_entry = versions[check_idx]
+        let cdiff = diff_capabilities(latest_entry["capabilities"], actual_caps)
+        if !cdiff["ok"] {
+            if len(cdiff["missing"]) > 0 {
+                errors.push("undeclared capabilities detected: " + str.join(cdiff["missing"], ", "))
+            }
+            if len(cdiff["extra"]) > 0 {
+                errors.push("extra declared capabilities not used by capsule: " + str.join(cdiff["extra"], ", "))
+            }
+        }
+    }
+
+    let ok = len(errors) == 0
+    let auto_merge = ok && !any_caps && len(actual_caps) == 0 && transitive_zero_cap
+    let res = {}
+    res["ok"] = ok
+    res["errors"] = errors
+    res["auto_merge_eligible"] = auto_merge
+    res["latest_index"] = latest_ver_idx
+    res["pkg"] = pkg
+    return res
+}
+
+fn json_escape(s) {
+    let out = "\""
+    let i = 0
+    let n = len(s)
+    while i < n {
+        let ch = s[i]
+        if ch == "\"" {
+            out = out + "\\\""
+        } else if ch == "\\" {
+            out = out + "\\\\"
+        } else if ch == "\n" {
+            out = out + "\\n"
+        } else if ch == "\r" {
+            out = out + "\\r"
+        } else if ch == "\t" {
+            out = out + "\\t"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn json_str_array(arr) {
+    let parts = []
+    let i = 0
+    while i < len(arr) {
+        parts.push(json_escape(arr[i]))
+        i = i + 1
+    }
+    return "[" + str.join(parts, ", ") + "]"
+}
+
+fn json_bool(b) {
+    if b { return "true" }
+    return "false"
+}
+
+fn resolve_latest_version(versions) {
+    let best_idx = -1
+    let best_sv = {}
+    let i = 0
+    while i < len(versions) {
+        let v = versions[i]
+        if !v["yanked"] {
+            let sv = semver.semver_parse(v["version"])
+            if sv["ok"] {
+                if best_idx < 0 || semver.semver_cmp(sv["value"], best_sv) > 0 {
+                    best_idx = i
+                    best_sv = sv["value"]
+                }
+            }
+        }
+        i = i + 1
+    }
+    return best_idx
+}
+
+fn sort_pkgs_by_name(pkgs) {
+    let out = []
+    let i = 0
+    while i < len(pkgs) {
+        out.push(pkgs[i])
+        i = i + 1
+    }
+    let j = 1
+    while j < len(out) {
+        let cur = out[j]
+        let k = j - 1
+        while k >= 0 && out[k]["name"] > cur["name"] {
+            out[k + 1] = out[k]
+            k = k - 1
+        }
+        out[k + 1] = cur
+        j = j + 1
+    }
+    return out
+}
+
+fn build_index_json(pkgs) {
+    let sorted = sort_pkgs_by_name(pkgs)
+    let pkg_blocks = []
+    let i = 0
+    while i < len(sorted) {
+        let p = sorted[i]
+        let versions = p["versions"]
+        let lidx = resolve_latest_version(versions)
+        let latest_str = "null"
+        let zero_cap = true
+        if lidx >= 0 {
+            let lv = versions[lidx]
+            latest_str = json_escape(lv["version"])
+            zero_cap = len(lv["capabilities"]) == 0
+        }
+        let v_blocks = []
+        let vi = 0
+        while vi < len(versions) {
+            let v = versions[vi]
+            let yr = ""
+            if reg_map_has(v, "yank_reason") { yr = v["yank_reason"] }
+            let mc = ""
+            if reg_map_has(v, "min_crush") { mc = v["min_crush"] }
+            let vb = "        {\"version\": " + json_escape(v["version"])
+            vb = vb + ", \"tag\": " + json_escape(v["tag"])
+            vb = vb + ", \"rev\": " + json_escape(v["rev"])
+            vb = vb + ", \"min_crush\": " + json_escape(mc)
+            vb = vb + ", \"capabilities\": " + json_str_array(v["capabilities"])
+            vb = vb + ", \"yanked\": " + json_bool(v["yanked"])
+            vb = vb + ", \"yank_reason\": " + json_escape(yr) + "}"
+            v_blocks.push(vb)
+            vi = vi + 1
+        }
+        let pb = "    {\n"
+        pb = pb + "      \"name\": " + json_escape(p["name"]) + ",\n"
+        pb = pb + "      \"repo\": " + json_escape(p["repo"]) + ",\n"
+        pb = pb + "      \"description\": " + json_escape(p["description"]) + ",\n"
+        pb = pb + "      \"license\": " + json_escape(p["license"]) + ",\n"
+        pb = pb + "      \"category\": " + json_escape(p["category"]) + ",\n"
+        pb = pb + "      \"submitted_by\": " + json_escape(p["submitted_by"]) + ",\n"
+        pb = pb + "      \"latest\": " + latest_str + ",\n"
+        pb = pb + "      \"zero_cap\": " + json_bool(zero_cap) + ",\n"
+        pb = pb + "      \"versions\": [\n" + str.join(v_blocks, ",\n") + "\n      ]\n    }"
+        pkg_blocks.push(pb)
+        i = i + 1
+    }
+    let out = "{\n  \"schema_version\": 1,\n  \"packages\": [\n"
+    out = out + str.join(pkg_blocks, ",\n") + "\n  ]\n}\n"
+    return out
+}
+
+fn render_index_html(pkgs) {
+    let sorted = sort_pkgs_by_name(pkgs)
+    let cards = []
+    let i = 0
+    while i < len(sorted) {
+        let p = sorted[i]
+        let versions = p["versions"]
+        let lidx = resolve_latest_version(versions)
+        let latest = "yanked"
+        let cap_badge = "zero-cap"
+        if lidx >= 0 {
+            let lv = versions[lidx]
+            latest = lv["version"]
+            if len(lv["capabilities"]) > 0 { cap_badge = str.join(lv["capabilities"], ", ") }
+        }
+        let card_tpl = "<article class=\"card\" data-name=\"{{name}}\" data-cat=\"{{category}}\"><h2><a href=\"p/{{name}}/index.html\">{{name}}</a> <span class=\"ver\">v{{latest}}</span></h2><p>{{description}}</p><div class=\"meta\"><span class=\"cat\">{{category}}</span> <span class=\"cap\">{{cap_badge}}</span></div></article>"
+        let ctx = {}
+        ctx["name"] = p["name"]
+        ctx["latest"] = latest
+        ctx["description"] = p["description"]
+        ctx["category"] = p["category"]
+        ctx["cap_badge"] = cap_badge
+        cards.push(template.template_render_html(card_tpl, ctx))
+        i = i + 1
+    }
+    let head = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Crush Capsules Registry</title>"
+    head = head + "<style>body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#111}"
+    head = head + ".card{border:1px solid #ddd;border-radius:8px;padding:1rem;margin:0.75rem 0}"
+    head = head + ".ver{font-size:0.85rem;color:#555;font-weight:normal}"
+    head = head + ".meta span{display:inline-block;background:#f3f4f6;padding:2px 8px;border-radius:4px;font-size:0.8rem;margin-right:6px}"
+    head = head + "input{width:100%;padding:0.6rem;font-size:1rem;margin-bottom:1rem;box-sizing:border-box}</style>"
+    head = head + "</head><body><h1>Crush Capsules</h1><p>Capability-audited Crush packages. <a href=\"index.json\">index.json</a></p>"
+    head = head + "<input id=\"q\" placeholder=\"Filter capsules...\" oninput=\"filterCaps()\"><div id=\"list\">\n"
+    let tail = "\n</div><script>function filterCaps(){var v=document.getElementById('q').value.toLowerCase();document.querySelectorAll('.card').forEach(function(c){c.style.display=c.textContent.toLowerCase().indexOf(v)>=0?'':'none';});}</script></body></html>\n"
+    return head + str.join(cards, "\n") + tail
+}
+
+fn render_package_html(p) {
+    let versions = p["versions"]
+    let lidx = resolve_latest_version(versions)
+    let latest = "none"
+    let cap_summary = "zero-capability (pure Crush)"
+    if lidx >= 0 {
+        let lv = versions[lidx]
+        latest = lv["version"]
+        if len(lv["capabilities"]) > 0 { cap_summary = str.join(lv["capabilities"], ", ") }
+    }
+    let rows = []
+    let i = 0
+    while i < len(versions) {
+        let v = versions[i]
+        let status = "active"
+        if v["yanked"] {
+            status = "YANKED"
+            if reg_map_has(v, "yank_reason") && len(v["yank_reason"]) > 0 {
+                status = "YANKED: " + v["yank_reason"]
+            }
+        }
+        let caps_txt = "none"
+        if len(v["capabilities"]) > 0 { caps_txt = str.join(v["capabilities"], ", ") }
+        let row_tpl = "<tr><td>{{version}}</td><td><code>{{tag}}</code></td><td><code>{{rev_short}}</code></td><td>{{caps}}</td><td>{{status}}</td></tr>"
+        let rctx = {}
+        rctx["version"] = v["version"]
+        rctx["tag"] = v["tag"]
+        rctx["rev_short"] = str.substring(v["rev"], 0, 10)
+        rctx["caps"] = caps_txt
+        rctx["status"] = status
+        rows.push(template.template_render_html(row_tpl, rctx))
+        i = i + 1
+    }
+    let header_tpl = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>{{name}} — Crush Capsules</title>"
+    header_tpl = header_tpl + "<style>body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#111}"
+    header_tpl = header_tpl + "pre{background:#f3f4f6;padding:0.75rem;border-radius:6px}table{width:100%;border-collapse:collapse}"
+    header_tpl = header_tpl + "th,td{border-bottom:1px solid #ddd;text-align:left;padding:0.5rem}</style></head><body>"
+    header_tpl = header_tpl + "<p><a href=\"../../index.html\">&larr; All capsules</a></p>"
+    header_tpl = header_tpl + "<h1>{{name}} <small>v{{latest}}</small></h1><p>{{description}}</p>"
+    header_tpl = header_tpl + "<p><strong>Repo:</strong> <a href=\"{{repo}}\">{{repo}}</a> &middot; <strong>License:</strong> {{license}} &middot; <strong>Capabilities:</strong> {{cap_summary}}</p>"
+    header_tpl = header_tpl + "<pre><code>crush-pkg add {{name}}@{{latest}}</code></pre>"
+    header_tpl = header_tpl + "<h2>Versions</h2><table><thead><tr><th>Version</th><th>Tag</th><th>Commit</th><th>Capabilities</th><th>Status</th></tr></thead><tbody>\n"
+    let hctx = {}
+    hctx["name"] = p["name"]
+    hctx["latest"] = latest
+    hctx["description"] = p["description"]
+    hctx["repo"] = p["repo"]
+    hctx["license"] = p["license"]
+    hctx["cap_summary"] = cap_summary
+    let head = template.template_render_html(header_tpl, hctx)
+    return head + str.join(rows, "\n") + "\n</tbody></table></body></html>\n"
+}
