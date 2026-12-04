@@ -15,9 +15,13 @@ on:
         type: string
         default: ""
       crush_pkg_version:
-        description: "Pinned crush-pkg version from crates.io (>= 0.13.0 for transitive capsule.lock)"
+        description: "Pinned Crush release installed with nixpt/setup-crush (>= 0.13.0 for transitive capsule.lock)"
         type: string
         default: "0.13.0"
+      crush_sha256:
+        description: "Optional SHA-256 of that release's tarball; when set, setup-crush also checks it"
+        type: string
+        default: ""
       build_site:
         description: "Upload generated index.json + static site as a workflow artifact"
         type: boolean
@@ -59,18 +63,11 @@ jobs:
           repository: nixpt/capsules-hub
           path: hub
 
-      - name: Cache crush-pkg ${{ inputs.crush_pkg_version }}
-        id: cache-crush-pkg
-        uses: actions/cache@v4
+      - name: Set up Crush ${{ inputs.crush_pkg_version }}
+        uses: nixpt/setup-crush@v1
         with:
-          path: ~/.cargo/bin/crush-pkg
-          key: ${{ runner.os }}-crush-pkg-${{ inputs.crush_pkg_version }}
-
-      - name: Install crush-pkg
-        if: steps.cache-crush-pkg.outputs.cache-hit != 'true'
-        env:
-          CRUSH_PKG_VERSION: ${{ inputs.crush_pkg_version }}
-        run: cargo install crush-pkg --version "$CRUSH_PKG_VERSION" --locked
+          version: ${{ inputs.crush_pkg_version }}
+          sha256: ${{ inputs.crush_sha256 }}
 
       - name: Collect capability & dependency evidence (CI-owned)
         env:
