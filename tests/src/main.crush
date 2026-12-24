@@ -475,7 +475,7 @@ fn caps_pkg(caps) {
     let p = fake_pkg("grants", "https://example.com/grants", false)
     p["versions"][0]["capabilities"] = caps
     p["category"] = "utilities"
-    p["submitted_by"] = "nixpt"
+    p["submitted_by"] = "example"
     return p
 }
 
