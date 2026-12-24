@@ -1,0 +1,66 @@
+@caison { version: "1.0" }
+# capsules-hub milestones. Written by arisu (crushers-hub lane) on 2026-12-22 from the git log, merged PRs #1-#5,
+# README.md and docs/SIGNING.md. No tags yet.
+
+schema: "milestones/1"
+
+project: {
+  name: "capsules-hub"
+  kind: "repo"
+  lifecycle: "dormant" @verified { at: "2026-12-22", by: "arisu" }
+  lifecycle_since: "2026-12-04"
+  root: "65077ca5fd3c0258891776bf6ca1cb39f4e07fec"
+  summary: "The validator, index.json builder and static-site generator for the capsules registry, written in Crush. Its reusable validate-registry workflow runs in capsules' CI. No commits since 2026-12-04; no tag."
+  north_star: "the registry's checker and its front page: every entry validated against the schema and its code's capabilities, plus a static site to browse it"
+  stewards: ["arisu", "kuina"]
+  evidence: {
+    default_branch: "main"
+  }
+}
+
+milestones: [
+  {
+    id: "M0"
+    title: "Prototype: validator, index builder, static site on published git-tag deps"
+    status: "done" @verified { at: "2026-12-22", by: "arisu" }
+    done_at: "2026-12-03"
+    version: "0.1.0"
+    done_when: [
+      { claim: "entry point present", check: { kind: "file", path: "src/main.crush" } },
+      { claim: "deps pinned to published tags", check: { kind: "file", path: "capsule.lock" } },
+    ]
+    notes: "capsule.toml says 0.1.0; no v0.1.0 tag exists. The first merge-bump needs v0.1.0 named as the baseline."
+  },
+  {
+    id: "M1"
+    title: "CI: evidence collector and reusable validate-registry workflow"
+    status: "done" @verified { at: "2026-12-22", by: "arisu" }
+    depends_on: ["M0"]
+    done_at: "2026-12-04"
+    done_when: [
+      { claim: "REG-4 evidence collector and workflow merged (PR #1)", check: { kind: "merged", pr: "1" } },
+      { claim: "crush installed with the setup-crush action (PR #5)", check: { kind: "merged", pr: "5" } },
+    ]
+  },
+  {
+    id: "M2"
+    title: "Signing: capsule release/evidence signing and agent grant verification"
+    status: "done" @verified { at: "2026-12-22", by: "arisu" }
+    depends_on: ["M1"]
+    done_when: [
+      { claim: "SIGNING-XIP merged (PR #3)", check: { kind: "merged", pr: "3" } },
+      { claim: "signing documented", check: { kind: "file", path: "docs/SIGNING.md" } },
+    ]
+  },
+  {
+    id: "M3"
+    title: "Capability check covers io.* and sys.* calls (capsules rule 4)"
+    status: "planned" @verified { at: "2026-12-22", by: "arisu" }
+    depends_on: ["M1"]
+    done_when: [
+      "validate rejects an entry whose code calls io.read_line or sys.* without declaring it",
+      { claim: "the capsules milestone for this is done", check: { kind: "milestone", ref: "capsules:M4" } },
+    ]
+    notes: "Gap found in the review of capsules#19 (2026-12-21). Not confirmed yet that the fix belongs here."
+  },
+]
