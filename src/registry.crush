@@ -652,6 +652,12 @@ fn json_escape(s) {
             out = out + "\\r"
         } else if ch == "\t" {
             out = out + "\\t"
+        } else if conv.ord(ch) < 32 {
+            let c = conv.ord(ch)
+            let hex = "0123456789abcdef"
+            let hi = "0"
+            if c >= 16 { hi = "1" }
+            out = out + "\\u00" + hi + str.char_at(hex, c % 16)
         } else {
             out = out + ch
         }
@@ -716,6 +722,101 @@ fn sort_pkgs_by_name(pkgs) {
     return out
 }
 
+// Plain-language text for capability names, shown before anyone runs a capsule.
+// risk is "none", "low" or "high".
+fn grant(label, risk) {
+    let g = {}
+    g["label"] = label
+    g["risk"] = risk
+    return g
+}
+
+fn grant_table() {
+    let t = {}
+    t["io.print"] = grant("print text to the screen", "none")
+    t["io.read"] = grant("read what you type", "low")
+    t["io.read_line"] = grant("read what you type", "low")
+    t["sys.args"] = grant("see the arguments you pass", "none")
+    t["sys.exit"] = grant("end the program", "none")
+    t["env.get"] = grant("read environment variables, which can hold secrets", "high")
+    t["time.now"] = grant("read the clock", "none")
+    t["time.now_ms"] = grant("read the clock", "none")
+    t["fs.read"] = grant("read files", "low")
+    t["fs.exists"] = grant("check whether a file or folder exists", "low")
+    t["fs.is_file"] = grant("check whether a path is a file", "low")
+    t["fs.list"] = grant("list what is in a folder", "low")
+    t["fs.mkdir"] = grant("create folders", "low")
+    t["fs.rm"] = grant("delete files", "high")
+    t["fs.write"] = grant("write and change files", "high")
+    t["polyglot.bash"] = grant("run shell commands on this machine", "high")
+    t["polyglot.javascript"] = grant("run JavaScript code on this machine", "high")
+    t["polyglot.python"] = grant("run Python code on this machine", "high")
+    return t
+}
+
+// Names missing from the table that still belong to a known family.
+fn grant_families() {
+    let f = {}
+    f["fs."] = grant("work with files", "high")
+    f["net."] = grant("use the network", "high")
+    f["env."] = grant("work with environment variables", "high")
+    f["polyglot."] = grant("run other-language code on this machine", "high")
+    return f
+}
+
+// {label, risk} for a capability name. A name nobody knows keeps its raw
+// spelling and gets risk "unrecognized".
+fn cap_label(name) {
+    let table = grant_table()
+    if reg_map_has(table, name) { return table[name] }
+    let families = grant_families()
+    let prefixes = ["fs.", "net.", "env.", "polyglot."]
+    let i = 0
+    while i < len(prefixes) {
+        if str.starts_with(name, prefixes[i]) { return families[prefixes[i]] }
+        i = i + 1
+    }
+    return grant(name, "unrecognized")
+}
+
+// Escaped HTML for a capability list; the raw name stays visible.
+fn grants_html(caps) {
+    let parts = []
+    let i = 0
+    while i < len(caps) {
+        let g = cap_label(caps[i])
+        let tpl = "<span class=\"grant grant-{{risk}}\" title=\"{{name}}\">{{label}} <small><code>{{name}}</code></small></span>"
+        if g["risk"] == "high" {
+            tpl = "<span class=\"grant grant-{{risk}}\" title=\"{{name}}\">{{label}} <strong>(high risk)</strong> <small><code>{{name}}</code></small></span>"
+        }
+        if g["risk"] == "unrecognized" {
+            tpl = "<span class=\"grant grant-{{risk}}\" title=\"{{name}}\"><code>{{name}}</code> <strong>(unrecognized)</strong></span>"
+        }
+        let ctx = {}
+        ctx["name"] = caps[i]
+        ctx["label"] = g["label"]
+        ctx["risk"] = g["risk"]
+        parts.push(template.template_render_html(tpl, ctx))
+        i = i + 1
+    }
+    return str.join(parts, ", ")
+}
+
+fn grant_style() {
+    return ".grant-high,.grant-unrecognized{color:#b00020}"
+}
+
+fn json_labels(caps) {
+    let parts = []
+    let i = 0
+    while i < len(caps) {
+        let g = cap_label(caps[i])
+        parts.push("{\"name\": " + json_escape(caps[i]) + ", \"label\": " + json_escape(g["label"]) + ", \"risk\": " + json_escape(g["risk"]) + "}")
+        i = i + 1
+    }
+    return "[" + str.join(parts, ", ") + "]"
+}
+
 fn build_index_json(pkgs) {
     let sorted = sort_pkgs_by_name(pkgs)
     let pkg_blocks = []
@@ -744,6 +845,7 @@ fn build_index_json(pkgs) {
             vb = vb + ", \"rev\": " + json_escape(v["rev"])
             vb = vb + ", \"min_crush\": " + json_escape(mc)
             vb = vb + ", \"capabilities\": " + json_str_array(v["capabilities"])
+            vb = vb + ", \"labels\": " + json_labels(v["capabilities"])
             vb = vb + ", \"yanked\": " + json_bool(v["yanked"])
             vb = vb + ", \"yank_reason\": " + json_escape(yr) + "}"
             v_blocks.push(vb)
@@ -780,9 +882,9 @@ fn render_index_html(pkgs) {
         if lidx >= 0 {
             let lv = versions[lidx]
             latest = lv["version"]
-            if len(lv["capabilities"]) > 0 { cap_badge = str.join(lv["capabilities"], ", ") }
+            if len(lv["capabilities"]) > 0 { cap_badge = grants_html(lv["capabilities"]) }
         }
-        let card_tpl = "<article class=\"card\" data-name=\"{{name}}\" data-cat=\"{{category}}\"><h2><a href=\"p/{{name}}/index.html\">{{name}}</a> <span class=\"ver\">v{{latest}}</span></h2><p>{{description}}</p><div class=\"meta\"><span class=\"cat\">{{category}}</span> <span class=\"cap\">{{cap_badge}}</span></div></article>"
+        let card_tpl = "<article class=\"card\" data-name=\"{{name}}\" data-cat=\"{{category}}\"><h2><a href=\"p/{{name}}/index.html\">{{name}}</a> <span class=\"ver\">v{{latest}}</span></h2><p>{{description}}</p><div class=\"meta\"><span class=\"cat\">{{category}}</span> <span class=\"cap\">{{{cap_badge}}}</span></div></article>"
         let ctx = {}
         ctx["name"] = p["name"]
         ctx["latest"] = latest
@@ -797,7 +899,7 @@ fn render_index_html(pkgs) {
     head = head + ".card{border:1px solid #ddd;border-radius:8px;padding:1rem;margin:0.75rem 0}"
     head = head + ".ver{font-size:0.85rem;color:#555;font-weight:normal}"
     head = head + ".meta span{display:inline-block;background:#f3f4f6;padding:2px 8px;border-radius:4px;font-size:0.8rem;margin-right:6px}"
-    head = head + "input{width:100%;padding:0.6rem;font-size:1rem;margin-bottom:1rem;box-sizing:border-box}</style>"
+    head = head + "input{width:100%;padding:0.6rem;font-size:1rem;margin-bottom:1rem;box-sizing:border-box}" + grant_style() + "</style>"
     head = head + "</head><body><h1>Crush Capsules</h1><p>Capability-audited Crush packages. <a href=\"index.json\">index.json</a></p>"
     head = head + "<input id=\"q\" placeholder=\"Filter capsules...\" oninput=\"filterCaps()\"><div id=\"list\">\n"
     let tail = "\n</div><script>function filterCaps(){var v=document.getElementById('q').value.toLowerCase();document.querySelectorAll('.card').forEach(function(c){c.style.display=c.textContent.toLowerCase().indexOf(v)>=0?'':'none';});}</script></body></html>\n"
@@ -814,7 +916,7 @@ fn render_package_html(p) {
         let lv = versions[lidx]
         latest = lv["version"]
         latest_tag = lv["tag"]
-        if len(lv["capabilities"]) > 0 { cap_summary = str.join(lv["capabilities"], ", ") }
+        if len(lv["capabilities"]) > 0 { cap_summary = grants_html(lv["capabilities"]) }
     }
     let install_html = "<p>No installable version (all yanked).</p>"
     if lidx >= 0 {
@@ -838,8 +940,8 @@ fn render_package_html(p) {
             }
         }
         let caps_txt = "none"
-        if len(v["capabilities"]) > 0 { caps_txt = str.join(v["capabilities"], ", ") }
-        let row_tpl = "<tr><td>{{version}}</td><td><code>{{tag}}</code></td><td><code>{{rev_short}}</code></td><td>{{caps}}</td><td>{{status}}</td></tr>"
+        if len(v["capabilities"]) > 0 { caps_txt = grants_html(v["capabilities"]) }
+        let row_tpl = "<tr><td>{{version}}</td><td><code>{{tag}}</code></td><td><code>{{rev_short}}</code></td><td>{{{caps}}}</td><td>{{status}}</td></tr>"
         let rctx = {}
         rctx["version"] = v["version"]
         rctx["tag"] = v["tag"]
@@ -849,13 +951,13 @@ fn render_package_html(p) {
         rows.push(template.template_render_html(row_tpl, rctx))
         i = i + 1
     }
-    let header_tpl = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>{{name}} — Crush Capsules</title>"
+    let header_tpl = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>{{name}} &mdash; Crush Capsules</title>"
     header_tpl = header_tpl + "<style>body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#111}"
     header_tpl = header_tpl + "pre{background:#f3f4f6;padding:0.75rem;border-radius:6px}table{width:100%;border-collapse:collapse}"
-    header_tpl = header_tpl + "th,td{border-bottom:1px solid #ddd;text-align:left;padding:0.5rem}</style></head><body>"
+    header_tpl = header_tpl + "th,td{border-bottom:1px solid #ddd;text-align:left;padding:0.5rem}" + grant_style() + "</style></head><body>"
     header_tpl = header_tpl + "<p><a href=\"../../index.html\">&larr; All capsules</a></p>"
     header_tpl = header_tpl + "<h1>{{name}} <small>v{{latest}}</small></h1><p>{{description}}</p>"
-    header_tpl = header_tpl + "<p><strong>Repo:</strong> <a href=\"{{repo}}\">{{repo}}</a> &middot; <strong>License:</strong> {{license}} &middot; <strong>Capabilities:</strong> {{cap_summary}}</p>"
+    header_tpl = header_tpl + "<p><strong>Repo:</strong> <a href=\"{{repo}}\">{{repo}}</a> &middot; <strong>License:</strong> {{license}} &middot; <strong>Capabilities:</strong> {{{cap_summary}}}</p>"
     let versions_tpl = "<h2>Versions</h2><table><thead><tr><th>Version</th><th>Tag</th><th>Commit</th><th>Capabilities</th><th>Status</th></tr></thead><tbody>\n"
     let hctx = {}
     hctx["name"] = p["name"]

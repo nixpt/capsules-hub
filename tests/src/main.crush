@@ -471,6 +471,61 @@ fn test_add_review_reasons_flips_gate() {
     crush_test.assert_false(res2["auto_merge_eligible"], "bool follows gate")
 }
 
+fn caps_pkg(caps) {
+    let p = fake_pkg("grants", "https://example.com/grants", false)
+    p["versions"][0]["capabilities"] = caps
+    p["category"] = "utilities"
+    p["submitted_by"] = "example"
+    return p
+}
+
+fn test_grant_label_known_name() {
+    let g = registry.cap_label("io.read_line")
+    crush_test.assert_eq(g["label"], "read what you type", "label")
+    crush_test.assert_eq(g["risk"], "low", "risk")
+    let p = caps_pkg(["io.read_line"])
+    let page = registry.render_package_html(p)
+    crush_test.assert_contains(page, "read what you type <small><code>io.read_line</code></small>", "page keeps raw name")
+    crush_test.assert_contains(page, "title=\"io.read_line\"", "title attribute")
+    crush_test.assert_contains(page, "<strong>Capabilities:</strong> <span class=\"grant grant-low\"", "summary label")
+    crush_test.assert_contains(page, "<td><span class=\"grant grant-low\"", "versions table label")
+    crush_test.assert_contains(registry.render_index_html([p]), "read what you type", "card label")
+    let json = registry.build_index_json([p])
+    crush_test.assert_contains(json, "\"capabilities\": [\"io.read_line\"]", "capabilities unchanged")
+    crush_test.assert_contains(json, "\"labels\": [{\"name\": \"io.read_line\", \"label\": \"read what you type\", \"risk\": \"low\"}]", "labels added")
+}
+
+fn test_grant_label_prefix_family() {
+    crush_test.assert_eq(registry.cap_label("net.http")["label"], "use the network", "net family")
+    crush_test.assert_eq(registry.cap_label("fs.chmod")["label"], "work with files", "fs family")
+    crush_test.assert_eq(registry.cap_label("env.set")["label"], "work with environment variables", "env family")
+    crush_test.assert_eq(registry.cap_label("polyglot.ruby")["risk"], "high", "polyglot family")
+}
+
+fn test_grant_label_unknown_stays_raw() {
+    let g = registry.cap_label("gpu.run")
+    crush_test.assert_eq(g["label"], "gpu.run", "raw")
+    crush_test.assert_eq(g["risk"], "unrecognized", "marked")
+    let p = caps_pkg(["<i>x\"y"])
+    let page = registry.render_package_html(p)
+    let card = registry.render_index_html([p])
+    crush_test.assert_contains(page, "<code>&lt;i&gt;x&quot;y</code> <strong>(unrecognized)</strong>", "page raw, escaped, marked")
+    crush_test.assert_contains(card, "<code>&lt;i&gt;x&quot;y</code> <strong>(unrecognized)</strong>", "card raw, escaped, marked")
+    crush_test.assert_false(str.contains(page, "<i>"), "no raw html on page")
+    crush_test.assert_false(str.contains(card, "<i>"), "no raw html on card")
+}
+
+fn test_grant_high_risk_marked() {
+    let page = registry.render_package_html(caps_pkg(["polyglot.bash", "io.print"]))
+    crush_test.assert_contains(page, "run shell commands on this machine <strong>(high risk)</strong>", "high marked")
+    crush_test.assert_false(str.contains(page, "print text to the screen <strong>"), "none not marked")
+}
+
+fn test_index_json_escapes_control_chars() {
+    let json = registry.build_index_json([caps_pkg(["a" + conv.chr(1) + conv.chr(31)])])
+    crush_test.assert_contains(json, "a\\u0001\\u001f", "control chars escaped")
+}
+
 fn main() {
     let s = crush_test.suite_new("capsules-hub registry", "tests/src/main.crush")
     crush_test.suite_test(s, "reserved name + bad sha + bad semver rejected", test_reserved_name_and_bad_sha_and_git_suffix_rejected)
@@ -503,5 +558,10 @@ fn main() {
     crush_test.suite_test(s, "transitive pinned rev attacks", test_transitive_unregistered_or_unpinned_or_yanked_rev_needs_review)
     crush_test.suite_test(s, "publisher_did and CI signature gate", test_publisher_did_and_ci_signature_gate)
     crush_test.suite_test(s, "add_review_reasons flips gate", test_add_review_reasons_flips_gate)
+    crush_test.suite_test(s, "grant label: known name", test_grant_label_known_name)
+    crush_test.suite_test(s, "grant label: prefix family", test_grant_label_prefix_family)
+    crush_test.suite_test(s, "grant label: unknown stays raw", test_grant_label_unknown_stays_raw)
+    crush_test.suite_test(s, "grant label: high risk marked", test_grant_high_risk_marked)
+    crush_test.suite_test(s, "index.json escapes control chars", test_index_json_escapes_control_chars)
     crush_test.suite_run(s, "pretty", "")
 }

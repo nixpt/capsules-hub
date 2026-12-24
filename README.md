@@ -34,6 +34,7 @@ crush run \
 - Output: `out_dir/index.json`, `out_dir/index.html`, and
   `out_dir/p/<name>/index.html` per package. If any entry fails validation the
   build prints `FAIL <name>: ...` lines and aborts without writing output.
+- The site and `labels` in `index.json` describe capabilities in plain words; unknown names stay raw, marked unrecognized.
 
 ## Unit tests
 
