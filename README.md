@@ -64,7 +64,10 @@ Each `packages/<name>.toml` is validated strictly (unknown keys are rejected):
   filename stem, and must not be a reserved name (`std`, `core`, `fs`, `net`,
   `crush`, ...; see `is_reserved_name`).
 - `repo` (required): canonical `https://github.com/<owner>/<repo>`, no `.git`.
-- `description`, `submitted_by` (required strings); `public_key` (optional).
+- `description`, `submitted_by` (required strings); `public_key` and
+  `publisher_did` (optional). `publisher_did` pins the publisher trust anchor
+  as a `did:key:z6Mk...` key (at least 52 characters); see the auto-merge gate
+  below and [`docs/SIGNING.md`](docs/SIGNING.md).
 - `license` (required): an SPDX expression built from an allowlist of ids
   (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MPL-2.0`,
   `Zlib`, `0BSD`, `Unlicense`, `CC0-1.0`, `BSL-1.0`, and the `-only` /
@@ -93,6 +96,12 @@ version = "0.1.0"
 rev = "<40-hex commit SHA>"          # must equal the entry's rev for that version
 actual_capabilities = ["fs.read"]    # what `crush-pkg check` found at that rev
 dependencies = ["toml@<40-hex rev>"] # pinned registry deps (`<name>@<rev>`, may be empty)
+# Optional CI release-signature fields (checked when the entry pins publisher_did):
+# release_verified = true            # bool; required when publisher_did is pinned
+# release_doc_id = "sha256:..."      # signed release attestation id
+# publisher_did = "did:key:z6Mk..."  # must match the entry's publisher_did
+# signer_did = "did:key:z6Mk..."     # agent or owner key that signed
+# signer_agent = "nixpt.vyoma"       # agent name, when signed by an agent key
 ```
 
 It is validated strictly; a malformed file fails that package. It must be
@@ -111,6 +120,10 @@ is valid and none of these review reasons apply:
 
 - a non-yanked version has no evidence record;
 - a non-yanked version declares or uses capabilities, or declares unused ones;
+- the entry pins `publisher_did` and a non-yanked version's evidence lacks
+  `release_verified` (`release_verified = false` is a hard error reported as
+  `untrusted-signer`, and an evidence `publisher_did` that disagrees with the
+  entry's is a hard error);
 - the repo owner differs from `submitted_by`;
 - a dependency listed in the evidence is missing a pinned `@<40-hex rev>`, is
   not in the registry, pins a `rev` that does not match a registered non-yanked
@@ -157,9 +170,9 @@ crush-pkg run --fs --fs-root .. --max-steps 50000000 -- \
 
 - `out_dir` must not already exist (`fs.mkdir` fails on an existing
   directory); remove it before re-running.
-- The hub itself declares `fs.read`, `fs.write`, `fs.list` and `fs.mkdir`. The
-  "zero-capability" remark applies to `src/registry.crush` only (it does no
-  I/O); `src/main.crush` does the file access.
+- The hub itself declares `fs.read`, `fs.write`, `fs.list`, `fs.mkdir` and
+  `fs.exists`. The "zero-capability" remark applies to `src/registry.crush`
+  only (it does no I/O); `src/main.crush` does the file access.
 - `crush-pkg check` reports `schema` / `template` as unused in dead-code
   analysis (harmless).
 
